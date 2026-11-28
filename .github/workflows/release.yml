@@ -58,7 +58,7 @@ jobs:
           test -d "$app"
           cpu="$TARGET_ARCH"
           if [[ "$cpu" == x64 ]]; then cpu=x86_64; fi
-          lipo -verify_arch "$cpu" "$app/Contents/MacOS/QuickPhotoCull"
+          lipo "$app/Contents/MacOS/QuickPhotoCull" -verify_arch "$cpu"
           codesign --verify --deep --strict "$app"
           hdiutil verify release/QuickPhotoCull-*-mac-"$TARGET_ARCH".dmg
       - name: Exercise packaged macOS app

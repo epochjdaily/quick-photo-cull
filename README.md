@@ -18,9 +18,9 @@
 
 | 设备 | 文件 |
 | --- | --- |
-| Windows x64 | `QuickPhotoCull-1.0.0-win-x64.exe` |
-| Mac（Apple Silicon） | `QuickPhotoCull-1.0.0-mac-arm64.dmg` |
-| Mac（Intel） | `QuickPhotoCull-1.0.0-mac-x64.dmg` |
+| Windows x64 | `QuickPhotoCull-1.0.1-win-x64.exe` |
+| Mac（Apple Silicon） | `QuickPhotoCull-1.0.1-mac-arm64.dmg` |
+| Mac（Intel） | `QuickPhotoCull-1.0.1-mac-x64.dmg` |
 
 发布附有 `SHA256SUMS.txt`，用于校验下载。macOS 包采用临时签名，适用于本地验证和分发。Apple 公证与 Windows 发布者签名需配置各平台的发布证书。
 
