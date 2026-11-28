@@ -1,0 +1,25 @@
+appId: app.quickphotocull.desktop
+productName: QuickPhotoCull
+icon: build/icon.png
+toolsets:
+  winCodeSign: '1.1.0'
+directories:
+  output: release
+files:
+  - dist/renderer/**/*
+  - src/electron/**/*
+  - src/main/**/*
+  - src/shared/**/*
+  - package.json
+win:
+  target: nsis
+  artifactName: 'QuickPhotoCull-${version}-win-${arch}.${ext}'
+mac:
+  target: dmg
+  category: public.app-category.photography
+  artifactName: 'QuickPhotoCull-${version}-mac-${arch}.${ext}'
+  identity: '-'
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  notarize: false

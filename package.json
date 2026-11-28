@@ -1,0 +1,33 @@
+{
+  "name": "quick-photo-cull",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A keyboard-first desktop application for comparing and sorting local photos.",
+  "author": "QuickPhotoCull contributors",
+  "productName": "QuickPhotoCull",
+  "type": "module",
+  "main": "src/electron/main.cjs",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "vite build",
+    "start": "electron .",
+    "dev": "npm run build && npm start",
+    "test": "node --test tests/*.test.cjs",
+    "test:desktop": "node --test tests/desktop.e2e.cjs",
+    "dist:win": "npm run build && electron-builder --win --x64 --publish never",
+    "dist:mac": "npm run build && electron-builder --mac --publish never"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "6.3.0",
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0",
+    "playwright": "1.65.1",
+    "vite": "8.4.0"
+  }
+}

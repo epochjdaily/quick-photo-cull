@@ -1,0 +1,9 @@
+/node_modules/
+/dist/
+/release/
+/playwright-report/
+/test-results/
+/.desktop-test-*/
+.DS_Store
+Thumbs.db
+*.log
