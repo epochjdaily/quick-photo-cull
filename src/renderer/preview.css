@@ -1,0 +1,10 @@
+.preview-panel[data-active="true"] { border-color: var(--accent); }
+.preview-panel[data-active="true"] .preview-heading { color: var(--accent); }
+.preview-panel--current[data-active="false"] { border-color: var(--line); }
+.preview-panel--current[data-active="false"] .preview-heading { color: var(--text); }
+.preview-panel[data-pinned="true"]:not([data-active="true"]) { border-color: #89705c; }
+.preview-heading .photo-badge--pinned { margin-left: auto; margin-right: 6px; }
+.photo-badges { position: absolute; top: 7px; right: 7px; z-index: 1; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; max-width: calc(100% - 14px); pointer-events: none; }
+.photo-badge { display: block; max-width: 176px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 6px; border: 1px solid #917153; border-radius: 4px; background: #211b16e6; color: #ffd4b5; font-size: 11px; line-height: 1.16; }
+.photo-hud { position: absolute; bottom: 8px; left: 8px; z-index: 1; display: flex; flex-wrap: wrap; gap: 3px 8px; max-width: calc(100% - 16px); padding: 6px 8px; border-radius: 5px; background: #15171ade; color: #e7e7e7; font-size: 11px; font-variant-numeric: tabular-nums; pointer-events: none; }
+.photo-clipping { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; object-fit: contain; image-rendering: pixelated; }

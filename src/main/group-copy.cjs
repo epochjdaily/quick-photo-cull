@@ -128,7 +128,16 @@ function numberedName(photoName, index) {
   return `${shortened}${suffix}`;
 }
 
-async function copyOriginal(photo, target, verifySource, { reuseExisting = true } = {}) {
+async function linkOriginal(photo, destination, verifySource) {
+  const before = await verifySource(photo);
+  await fs.link(photo.path, destination);
+  const linked = await probe(destination);
+  if (!linked?.isFile() || !sameInode(before, linked) || before.size !== linked.size || before.mtimeNs !== linked.mtimeNs) {
+    throw new Error(`硬链接来源在操作期间发生变化，请检查：${destination}`);
+  }
+}
+
+async function copyOriginal(photo, target, verifySource, { reuseExisting = true, strategy = 'copy' } = {}) {
   const before = await verifySource(photo);
   const indexedSuffixes = new Map();
   const extension = path.extname(photo.name);
@@ -172,6 +181,22 @@ async function copyOriginal(photo, target, verifySource, { reuseExisting = true 
     }
   }
 
+  if (strategy === 'hardlink') {
+    for (let index = 1; ; index += 1) {
+      if (indexedSuffixes.has(index)) continue;
+      const filename = numberedName(photo.name, index);
+      const candidate = path.join(target, filename);
+      try {
+        await linkOriginal(photo, candidate, verifySource);
+        return { status: 'copied', path: candidate, name: filename, method: 'hardlink' };
+      } catch (error) {
+        if (unsupportedHardLink.has(error.code)) break;
+        if (error.code !== 'EEXIST') throw error;
+        if (await canReuse(candidate)) return { status: 'exists', path: candidate, name: filename };
+      }
+    }
+  }
+
   const staged = path.join(target, `.photo-copy-${randomUUID()}.tmp`);
   try {
     await fs.copyFile(photo.path, staged, constants.COPYFILE_EXCL);
@@ -184,7 +209,7 @@ async function copyOriginal(photo, target, verifySource, { reuseExisting = true 
       const candidate = path.join(target, filename);
       try {
         await publish(staged, candidate);
-        return { status: 'copied', path: candidate, name: filename };
+        return { status: 'copied', path: candidate, name: filename, ...(strategy === 'hardlink' ? { method: 'copy' } : {}) };
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
         if (await canReuse(candidate)) return { status: 'exists', path: candidate, name: filename };
@@ -195,4 +220,76 @@ async function copyOriginal(photo, target, verifySource, { reuseExisting = true 
   }
 }
 
-module.exports = { copyOriginal, numberedName, pathKey, probe, resolveGroupDirectory, sha256, unchanged, validateGroupConfig };
+async function sameContents(source, target, sourceInfo, targetInfo) {
+  return targetInfo?.isFile() && sourceInfo.size === targetInfo.size && await sha256(source) === await sha256(target) &&
+    unchanged(targetInfo, await probe(target) ?? {});
+}
+
+async function copyExact(photo, destination, before, verifySource, strategy) {
+  if (strategy === 'hardlink') {
+    try {
+      await linkOriginal(photo, destination, verifySource);
+      return 'hardlink';
+    } catch (error) {
+      if (!unsupportedHardLink.has(error.code)) throw error;
+    }
+  }
+  const staged = path.join(path.dirname(destination), `.photo-copy-${randomUUID()}.tmp`);
+  try {
+    await fs.copyFile(photo.path, staged, constants.COPYFILE_EXCL);
+    if (!unchanged(before, await verifySource(photo))) throw new Error('源照片在复制期间发生变化，请重新打开文件夹。');
+    await publish(staged, destination);
+    return 'copy';
+  } finally {
+    await fs.unlink(staged).catch(() => {});
+  }
+}
+
+async function removeCreatedCopy({ path: file, identity }) {
+  const current = await probe(file);
+  if (!current) return;
+  if (current.dev !== identity.dev || current.ino !== identity.ino || current.size !== identity.size || current.mtimeNs !== identity.mtimeNs) {
+    throw new Error(`保留已改变的目标文件：${file}`);
+  }
+  await fs.unlink(file);
+}
+
+async function copyAsset(photos, directory, verifySource, { reuseExisting = true, strategy = 'copy' } = {}) {
+  if (photos.length === 1) {
+    const result = await copyOriginal(photos[0], directory, verifySource, { reuseExisting, strategy });
+    return { ...result, files: [{ ...result, originalPath: photos[0].path }] };
+  }
+  const baseline = await Promise.all(photos.map(verifySource));
+  for (let index = 1; ; index += 1) {
+    const targets = photos.map((photo) => path.join(directory, numberedName(photo.name, index)));
+    const existing = await Promise.all(targets.map(probe));
+    const reusable = await Promise.all(existing.map((info, member) => info && reuseExisting &&
+      sameContents(photos[member].path, targets[member], baseline[member], info)));
+    if (existing.some((info, member) => info && !reusable[member])) continue;
+
+    const files = [];
+    const written = [];
+    try {
+      for (const [member, photo] of photos.entries()) {
+        const target = targets[member];
+        const name = path.basename(target);
+        if (reusable[member]) {
+          await verifySource(photo);
+          files.push({ status: 'exists', path: target, name, originalPath: photo.path });
+          continue;
+        }
+        const method = await copyExact(photo, target, baseline[member], verifySource, strategy);
+        written.push({ path: target, identity: await probe(target) });
+        files.push({ status: 'copied', path: target, name, originalPath: photo.path, method });
+      }
+      return { ...files[0], status: written.length ? 'copied' : 'exists', files };
+    } catch (error) {
+      const rollback = await Promise.allSettled(written.map(removeCreatedCopy));
+      if (rollback.some(({ status }) => status === 'rejected')) throw new AggregateError(
+        [error, ...rollback.filter(({ status }) => status === 'rejected').map(({ reason }) => reason)], '成组复制失败，部分新文件无法安全回滚。');
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+}
+
+module.exports = { copyAsset, copyOriginal, numberedName, pathKey, probe, resolveGroupDirectory, sha256, unchanged, validateGroupConfig };

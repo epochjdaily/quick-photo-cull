@@ -2,9 +2,10 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { DEFAULT_GROUP_ORDER, defaultShortcuts, migrateShortcuts } = require('../shared/shortcuts.cjs');
+const { normalizePreferences } = require('../shared/preferences.cjs');
 
 function emptySettings(platform) {
-  return { version: 2, shortcuts: defaultShortcuts(platform), sources: {} };
+  return { version: 2, schemaVersion: 2, shortcuts: defaultShortcuts(platform), preferences: normalizePreferences(), sources: {} };
 }
 
 function sourceSettings(settings, folder) {
@@ -80,11 +81,18 @@ class SettingsStore {
 
     try {
       const parsed = JSON.parse(content);
-      if (![1, 2].includes(parsed.version) || !parsed.sources || typeof parsed.sources !== 'object' || Array.isArray(parsed.sources)) {
+      if (![1, 2].includes(parsed.version) || (parsed.schemaVersion !== undefined && ![1, 2].includes(parsed.schemaVersion)) ||
+        !parsed.sources || typeof parsed.sources !== 'object' || Array.isArray(parsed.sources)) {
         throw new Error('设置文件格式不受支持');
       }
-      parsed.shortcuts = migrateShortcuts(parsed.shortcuts, this.#platform);
+      const groupKeys = Object.values(parsed.sources).flatMap((source) => [
+        ...(Array.isArray(source?.groups?.order) ? source.groups.order : []),
+        ...Object.keys(source?.groups?.bindings ?? {}),
+      ]);
+      parsed.shortcuts = migrateShortcuts(parsed.shortcuts, this.#platform, groupKeys);
+      parsed.preferences = normalizePreferences(parsed.preferences);
       parsed.version = 2;
+      parsed.schemaVersion = 2;
       this.#settings = parsed;
     } catch (error) {
       throw new Error(`无法读取本机设置：${error.message}`, { cause: error });

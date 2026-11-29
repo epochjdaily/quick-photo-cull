@@ -1,10 +1,9 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import {
   DEFAULT_SHORTCUTS, DEFAULT_GROUP_ORDER, formatShortcut, shortcutFromEvent,
-  SHORTCUT_ACTIONS, validateGroupShortcuts, validateShortcuts,
+  SHORTCUT_ACTIONS, SHORTCUT_NAMES, validateGroupShortcuts, validateShortcuts,
 } from '../shared/shortcuts.js'
 import { Icon } from './icons.jsx'
-import { SHORTCUT_NAMES } from './workspace-controls.jsx'
 
 const platform = navigator.platform
 
@@ -12,7 +11,7 @@ export function getMessage(error) {
   return (error?.message || String(error)).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
 }
 
-export function Dialog({ title, className = '', busy, onClose, children }) {
+export function Dialog({ title, className = '', busy, onClose, onKeyDown, closeLabel = '关闭设置', children }) {
   const ref = useRef(null)
   const label = useId()
 
@@ -24,13 +23,13 @@ export function Dialog({ title, className = '', busy, onClose, children }) {
   }, [])
 
   return (
-    <dialog ref={ref} className={'dialog ' + className} aria-labelledby={label} onCancel={(event) => {
+    <dialog ref={ref} className={'dialog ' + className} aria-labelledby={label} onKeyDown={onKeyDown} onCancel={(event) => {
       event.preventDefault()
       if (!busy) onClose()
     }}>
       <header className="dialog-header">
         <h2 id={label}>{title}</h2>
-        <button type="button" className="icon-button" aria-label="关闭设置" disabled={busy} onClick={onClose}><Icon name="close" /></button>
+        <button type="button" className="icon-button" aria-label={closeLabel} disabled={busy} onClick={onClose}><Icon name="close" /></button>
       </header>
       {children}
     </dialog>
@@ -213,4 +212,95 @@ export function GroupsDialog({ initial, focusShortcut, shortcuts, chooseOutputFo
       </form>
     </Dialog>
   )
+}
+
+export function PreferencesDialog({ preferences, onSave, onClose }) {
+  const [draft, setDraft] = useState(preferences)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  function update(name, value) {
+    setDraft((previous) => ({ ...previous, [name]: value }))
+    setError('')
+  }
+
+  async function save(event) {
+    event.preventDefault()
+    if (saving) return
+    setSaving(true)
+    try {
+      await onSave(draft)
+      onClose()
+    } catch (failure) {
+      setError(getMessage(failure))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <Dialog title="选片设置" busy={saving} onClose={onClose} className="preferences-dialog">
+    <form onSubmit={save}>
+      <div className="dialog-body preferences-body">
+        <label className="preference-row">
+          <span>文件操作</span>
+          <select value={draft.commitMode} disabled={saving} onChange={(event) => update('commitMode', event.target.value)}>
+            <option value="immediate">即时执行</option>
+            <option value="staged">先暂存后提交</option>
+          </select>
+        </label>
+        <label className="preference-row">
+          <span>归类与收藏方式</span>
+          <select value={draft.copyStrategy} disabled={saving} onChange={(event) => update('copyStrategy', event.target.value)}>
+            <option value="copy">独立副本</option>
+            <option value="hardlink">同卷硬链接</option>
+          </select>
+        </label>
+        {draft.copyStrategy === 'hardlink' && <p className="preference-note">同卷链接共享文件内容。外部修图软件原地修改一份时，其他链接的内容也会变化。跨卷使用复制。</p>}
+        <label className="preference-check"><input type="checkbox" checked={draft.pairRawWithJpg} disabled={saving}
+          onChange={(event) => update('pairRawWithJpg', event.target.checked)} />同名 RAW 与 JPEG 联动</label>
+        <label className="preference-row">
+          <span>成对照片复制范围</span>
+          <select value={draft.rawCopyScope} disabled={saving} onChange={(event) => update('rawCopyScope', event.target.value)}>
+            <option value="both">RAW 与 JPEG</option><option value="jpg-only">仅 JPEG</option><option value="raw-only">仅 RAW</option>
+          </select>
+        </label>
+        <label className="preference-check"><input type="checkbox" checked={draft.includeSubdirectories} disabled={saving}
+          onChange={(event) => update('includeSubdirectories', event.target.checked)} />扫描子目录（最多五层）</label>
+        <label className="preference-check"><input type="checkbox" checked={draft.watchFolder} disabled={saving}
+          onChange={(event) => update('watchFolder', event.target.checked)} />自动刷新外部变动</label>
+        <label className="preference-check"><input type="checkbox" checked={draft.autoAdvanceAfterGroup} disabled={saving}
+          onChange={(event) => update('autoAdvanceAfterGroup', event.target.checked)} />归类后自动下一张</label>
+        <label className="preference-check"><input type="checkbox" checked={draft.hideProcessed} disabled={saving}
+          onChange={(event) => update('hideProcessed', event.target.checked)} />隐藏已归类/已收藏</label>
+        <label className="preference-check"><input type="checkbox" checked={draft.showContextHints} disabled={saving}
+          onChange={(event) => update('showContextHints', event.target.checked)} />显示底部快捷键提示</label>
+        <label className="preference-check"><input type="checkbox" checked={draft.diskThumbnailCache} disabled={saving}
+          onChange={(event) => update('diskThumbnailCache', event.target.checked)} />在本机保存缩略图缓存</label>
+        <label className="preference-row">
+          <span>连拍时间间隔（秒）</span>
+          <input type="number" min="0.1" max="60" step="0.1" required value={draft.burstGapSeconds} disabled={saving}
+            onChange={(event) => update('burstGapSeconds', event.target.value === '' ? '' : Number(event.target.value))} />
+        </label>
+        <label className="preference-check"><input type="checkbox" checked={draft.burstHash} disabled={saving}
+          onChange={(event) => update('burstHash', event.target.checked)} />用缩略图相似度辅助识别连拍</label>
+        <label className="preference-check"><input type="checkbox" checked={draft.sharpness} disabled={saving}
+          onChange={(event) => update('sharpness', event.target.checked)} />显示连拍组内锐度参考</label>
+        {error && <p className="dialog-error" role="alert"><Icon name="warning" size={17} />{error}</p>}
+      </div>
+      <footer className="dialog-footer dialog-footer--end">
+        <button type="button" className="button" disabled={saving} onClick={onClose}>取消</button>
+        <button type="submit" className="button button--primary" disabled={saving}>保存设置</button>
+      </footer>
+    </form>
+  </Dialog>
+}
+
+export function StagingRecoveryDialog({ count, busy, restore, discard }) {
+  return <Dialog title="恢复上次暂存" busy={busy} onClose={restore}>
+    <div className="dialog-body"><p className="dialog-intro">此目录还有 {count} 张照片的未提交标记。恢复后可以继续筛选，再由你提交文件变更。</p></div>
+    <footer className="dialog-footer dialog-footer--end">
+      <button type="button" className="button" onClick={discard} disabled={busy}>丢弃暂存记录</button>
+      <button type="button" className="button button--primary" onClick={restore} disabled={busy}>恢复上次未提交标记</button>
+    </footer>
+  </Dialog>
 }

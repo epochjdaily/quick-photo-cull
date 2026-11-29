@@ -1,0 +1,50 @@
+.start-guide { min-height: 0; flex: 1; overflow: auto; padding: clamp(18px, 4vh, 42px) 26px; background: #1e1e1e; }
+.start-guide-inner { width: min(820px, 100%); margin: 0 auto; }
+.start-guide-intro { display: grid; justify-items: start; gap: 10px; padding: 0 0 23px; border-bottom: 1px solid var(--line); }
+.start-guide-intro > .icon { color: var(--light-accent); }
+.start-guide-intro h1 { font-size: clamp(24px, 3.3vw, 35px); font-weight: 670; }
+.start-guide-intro p, .start-guide-steps ol { color: var(--muted); font-size: 14px; line-height: 1.65; }
+.start-guide-actions { display: flex; gap: 7px; margin-top: 3px; }
+.start-guide-columns { display: grid; grid-template-columns: minmax(0, .94fr) minmax(0, 1.06fr); gap: clamp(16px, 4vw, 38px); padding-top: 21px; }
+.start-guide h2 { font-size: 16px; font-weight: 670; }
+.start-guide-steps ol { margin: 12px 0 15px; padding-left: 21px; }
+.start-guide-steps li + li { margin-top: 3px; }
+.start-guide-keys { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; margin: 0; }
+.start-guide-keys div { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.start-guide-keys dd, .help-shortcuts dd { margin: 0; }
+.start-guide-keys kbd, .help-keys kbd, .help-shortcuts dd kbd { min-width: 23px; min-height: 25px; padding-inline: 5px; white-space: nowrap; }
+.start-guide-recent { min-width: 0; }
+.start-guide-recent h2 { margin-bottom: 8px; }
+.recent-folders-list { list-style: none; margin: 0; padding: 0; }
+.recent-folders-empty { padding: 12px 5px; color: var(--muted); font-size: 13px; }
+.recent-folder { display: flex; align-items: center; min-width: 0; min-height: 50px; border-bottom: 1px solid var(--line); }
+.recent-folder-open { display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0; padding: 7px 6px; border: 0; border-radius: 5px; background: transparent; text-align: left; }
+.recent-folder-open:hover:not(:disabled) { background: var(--button); }
+.recent-folder-open > .icon { flex: none; color: var(--light-accent); }
+.recent-folder-caption { display: grid; gap: 3px; min-width: 0; flex: 1; }
+.recent-folder-caption > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-folder-caption strong { font-size: 13px; font-weight: 650; }
+.recent-folder-caption span, .recent-folder-progress { color: var(--muted); font-size: 11px; }
+.recent-folder-progress { flex: none; font-variant-numeric: tabular-nums; }
+.recent-folder .recent-folder-remove { flex: none; width: 30px; height: 29px; margin-left: 3px; color: var(--muted); }
+.help-dialog { width: min(740px, calc(100vw - 32px)); }
+.help-tabs { display: flex; gap: 9px; padding: 8px 23px 0; border-bottom: 1px solid var(--line); }
+.help-tabs button { padding: 10px 6px 9px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 14px; }
+.help-tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--light-accent); font-weight: 650; }
+.help-content { max-height: min(580px, calc(100vh - 170px)); overflow: auto; }
+.help-current { display: flex; align-items: center; gap: 9px; margin-bottom: 16px; color: var(--muted); font-size: 13px; }
+.help-current strong { padding: 3px 7px; border: 1px solid #765237; border-radius: 4px; color: var(--light-accent); }
+.help-shortcuts { display: grid; grid-template-columns: 1fr 1fr; align-items: start; gap: 14px 21px; }
+.help-shortcuts > section:first-child { grid-row: span 3; }
+.help-shortcuts h3, .help-workflows h3 { margin: 0 0 5px; font-size: 14px; }
+.help-shortcuts dl { margin: 0; }
+.help-shortcuts dl > div { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 36px; padding: 4px 6px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+.help-shortcuts dl > .help-action-current { color: inherit; background: #30302e; }
+.help-keys { display: flex; align-items: center; gap: 4px; }
+.help-shortcuts section p, .help-workflows p { color: var(--muted); line-height: 1.6; font-size: 13px; }
+.help-workflows { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.help-workflows section { padding: 12px; border: 1px solid var(--line); border-radius: 5px; }
+@media (max-width: 660px) {
+  .start-guide-columns, .help-shortcuts, .help-workflows { grid-template-columns: 1fr; }
+  .help-shortcuts > section:first-child { grid-row: auto; }
+}

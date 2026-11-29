@@ -24,6 +24,7 @@
 .batch-view__pager,
 .batch-view__size,
 .batch-view__size-buttons,
+.batch-view__zoom,
 .batch-view__submit,
 .batch-view__progress,
 .batch-detail__actions {
@@ -34,6 +35,7 @@
 }
 
 .batch-view__header .button { min-height: 32px; }
+.batch-view__zoom { gap: 5px; }
 .batch-view__position { min-width: 55px; text-align: center; font-weight: 650; font-size: 14px; }
 .batch-view__size > span { color: var(--muted); font-size: 13px; }
 .batch-view__size-buttons { gap: 2px; padding: 2px; border: 1px solid var(--button-line); border-radius: 5px; background: var(--surface); }
@@ -84,9 +86,10 @@
 
 .batch-card__pick:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .batch-card__pick:disabled { opacity: 1; }
-.batch-card__image { position: relative; display: block; min-width: 0; min-height: 0; background: #101112; }
-.batch-card__image img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; user-select: none; }
-.batch-card__image-message { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 7px; color: var(--muted); font-size: 13px; }
+.batch-card__pick .batch-card__image { display: block; margin: 0; background: #101112; touch-action: pan-y; }
+.batch-card__pick .batch-card__image.pannable { touch-action: none; }
+.batch-card__placeholder { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: .42; pointer-events: none; }
+.batch-card__image .preview-message { gap: 7px; color: var(--muted); font-size: 13px; }
 .batch-card__label { display: flex; min-width: 0; min-height: 34px; gap: 8px; align-items: center; padding: 4px 113px 4px 9px; border-top: 1px solid var(--line); }
 .batch-card__filename { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .batch-card__check { display: grid; place-items: center; width: 17px; height: 17px; flex: none; border: 1px solid var(--soft); border-radius: 3px; }
@@ -114,12 +117,12 @@
 }
 
 @media (max-width: 840px) {
-  .batch-view__header, .batch-view__footer { padding-inline: 10px; }
+  .batch-view__header, .batch-view__footer { padding-inline: 10px; gap: 8px; }
   .batch-grid { gap: 7px; padding-inline: 8px; }
   .batch-view__hint, .batch-view__submit-key { display: none; }
 }
 
-@media (max-width: 540px) {
+@media (max-width: 610px) {
   .batch-view__header, .batch-view__footer { flex-wrap: wrap; gap: 7px; }
   .batch-view__size > span { display: none; }
   .batch-card__label { padding-right: 76px; gap: 4px; }

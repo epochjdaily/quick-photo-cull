@@ -4,9 +4,13 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
 const { _electron: electron } = require('playwright');
+const sharp = require('sharp');
 
 const projectRoot = path.resolve(__dirname, '..');
 const undoKey = process.platform === 'darwin' ? 'Meta+z' : 'Control+z';
+const commitKey = process.platform === 'darwin' ? 'Meta+Enter' : 'Control+Enter';
+const openKey = process.platform === 'darwin' ? 'Meta+o' : 'Control+o';
+const refreshKey = process.platform === 'darwin' ? 'Meta+r' : 'F5';
 
 function bitmap(color) {
   const width = 640;
@@ -202,6 +206,18 @@ test('desktop culls, restores, groups, and compares a selected batch', { timeout
     await shortcuts.getByRole('button', { name: '保存', exact: true }).click();
     await shortcuts.waitFor({ state: 'hidden' });
     assert.match(await page.getByRole('button', { name: '删除', exact: true }).getAttribute('title'), /D/);
+    const focused = await page.evaluate(() => document.activeElement?.outerHTML);
+    await page.keyboard.press('Shift+/');
+    const help = page.getByRole('dialog', { name: '操作说明与快捷键' });
+    await help.getByText('双图初筛', { exact: true }).first().waitFor();
+    assert.equal(await help.locator('dl > div').filter({ has: page.getByText('删除', { exact: true }) }).locator('kbd').textContent(), 'D');
+    assert.equal(await help.locator('dl > div').filter({ has: page.getByText('小林', { exact: true }) }).locator('kbd').textContent(), '0');
+    await help.getByRole('tab', { name: '功能与流程说明' }).click();
+    await help.getByRole('heading', { name: '先快速初筛，再做多图精选' }).waitFor();
+    if (process.env.QUICK_CULL_HELP_SCREENSHOT) await page.screenshot({ path: process.env.QUICK_CULL_HELP_SCREENSHOT });
+    await page.keyboard.press('Escape');
+    await help.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => document.activeElement?.outerHTML), focused);
     await page.keyboard.press('z');
     await verifyCurrent(page, '12.bmp');
     await page.keyboard.press('c');
@@ -214,9 +230,14 @@ test('desktop culls, restores, groups, and compares a selected batch', { timeout
     application = reopened.application;
     activePage = reopened.page;
     reopened.page.on('pageerror', (failure) => errors.push(failure.message));
-    await reopened.page.keyboard.press('Control+o');
+    const recent = reopened.page.locator('.start-guide').getByRole('button', { name: /^源照片 / });
+    await recent.waitFor();
+    await recent.click();
+    await verifyCurrent(reopened.page, '12.bmp');
+    const upcomingAfterRestart = reopened.page.getByRole('complementary', { name: '后续照片' });
+    for (let step = 0; step < 4; step += 1) await reopened.page.keyboard.press('ArrowLeft');
     await verifyCurrent(reopened.page, '1.bmp');
-    await reopened.page.keyboard.press('ArrowRight');
+    await upcomingAfterRestart.getByRole('button', { name: '跳至 2.bmp' }).click();
     await verifyCurrent(reopened.page, '2.bmp');
     await currentPhoto(reopened.page).getByText('已收藏', { exact: true }).waitFor();
     await reopened.page.getByRole('button', { name: /归类到小林/ }).waitFor();
@@ -277,6 +298,267 @@ test('desktop culls, restores, groups, and compares a selected batch', { timeout
   } catch (failure) {
     if (!activePage) throw failure;
     const state = await activePage.locator('body').innerText().catch(() => 'unavailable');
+    throw new Error(`${failure.message}\nDesktop state:\n${state}`, { cause: failure });
+  } finally {
+    if (application) await application.close();
+    await fs.rm(fixture, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});
+
+async function dropPath(page, filePath) {
+  const session = await page.context().newCDPSession(page);
+  try {
+    for (const type of ['dragEnter', 'dragOver', 'drop']) {
+      await session.send('Input.dispatchDragEvent', {
+        type, x: 240, y: 215, data: { items: [], files: [filePath], dragOperationsMask: 1 },
+      });
+    }
+  } finally {
+    await session.detach();
+  }
+}
+
+test('desktop opens a real drop and resumes staged culling with a pinned reference and EXIF', { timeout: 95000 }, async () => {
+  const fixture = await fs.mkdtemp(path.join(projectRoot, '.desktop-test-evolution-'));
+  assert.equal(path.dirname(fixture), projectRoot);
+  const source = path.join(fixture, 'source');
+  const output = path.join(fixture, 'output');
+  const profile = path.join(fixture, 'profile');
+  const errors = [];
+  let application;
+  let page;
+
+  try {
+    await Promise.all([fs.mkdir(source), fs.mkdir(output), fs.mkdir(profile)]);
+    const names = ['A.jpg', 'B.jpg', 'C.jpg', 'D.jpg', 'E.jpg', 'F.jpg', 'G.jpg'];
+    const bytes = await Promise.all(names.map((name, index) => sharp({
+      create: { width: 900, height: 600, channels: 3, background: { r: 40 + index * 18, g: 55, b: 115 } },
+    }).withExif({ IFD2: { ExposureTime: '1/250', FNumber: '14/5', DateTimeOriginal: `2026:11:17 15:34:0${index}` } })
+      .jpeg().toBuffer().then(async (data) => {
+        await fs.writeFile(path.join(source, name), data);
+        return data;
+      })));
+
+    ({ application, page } = await startDesktop(profile, source, output));
+    page.on('pageerror', (error) => errors.push(error.message));
+    await dropPath(page, source);
+    await verifyCurrent(page, 'A.jpg');
+    await dropPath(page, path.join(source, 'B.jpg'));
+    await verifyCurrent(page, 'B.jpg');
+    await page.keyboard.press('b');
+    const burst = page.getByRole('region', { name: '多图精选工作区' });
+    await burst.getByText('第 1/2 页', { exact: true }).waitFor();
+    assert.equal(await burst.locator('[data-batch-id]').count(), 6);
+    await burst.getByRole('button', { name: '下一组' }).click();
+    await burst.getByText('第 2/2 页', { exact: true }).waitFor();
+    assert.equal(await burst.locator('[data-batch-id]').count(), 1);
+    await page.getByRole('button', { name: '双图初筛', exact: true }).click();
+    await verifyCurrent(page, 'B.jpg');
+    await page.keyboard.press('p');
+    const reference = page.getByRole('region', { name: '锁定参考图', exact: true });
+    await reference.getByRole('img', { name: 'A.jpg', exact: true }).waitFor();
+    await page.keyboard.press('ArrowRight');
+    await verifyCurrent(page, 'C.jpg');
+    await reference.getByRole('img', { name: 'A.jpg', exact: true }).waitFor();
+    await page.keyboard.press('i');
+    await reference.getByText(/1\/250/).waitFor();
+    await page.keyboard.press('i');
+    await reference.getByText(/1\/250/).waitFor({ state: 'hidden' });
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('x');
+    await verifyBytes(path.join(source, '收藏', 'A.jpg'), bytes[0]);
+    await page.keyboard.press('Shift+p');
+    await reference.getByRole('img', { name: 'C.jpg', exact: true }).waitFor();
+    await verifyCurrent(page, 'D.jpg');
+    await fs.rename(path.join(source, 'C.jpg'), path.join(fixture, 'outside-reference.jpg'));
+    await reference.waitFor({ state: 'hidden', timeout: 6500 });
+
+    await page.getByRole('button', { name: '编辑分组', exact: true }).click();
+    const groups = page.getByRole('dialog', { name: '编辑分组' });
+    await groups.getByRole('button', { name: '选择文件夹' }).click();
+    await groups.getByRole('textbox', { name: '数字 1 的文件夹名' }).fill('export');
+    await groups.getByRole('button', { name: '保存分组' }).click();
+    await groups.waitFor({ state: 'hidden' });
+
+    const stageToggle = page.getByRole('button', { name: '暂存模式', exact: true });
+    await stageToggle.click();
+    await waitFor(async () => await stageToggle.getAttribute('aria-pressed') === 'true', 'Staging did not turn on');
+    await verifyCurrent(page, 'D.jpg');
+    await page.keyboard.press('1');
+    await page.keyboard.press('x');
+    await page.keyboard.press('z');
+    await page.getByText('待移入最近删除 1 张', { exact: true }).waitFor();
+    await verifyCurrent(page, 'E.jpg');
+    await verifyBytes(path.join(source, 'D.jpg'), bytes[3]);
+    await assert.rejects(fs.stat(path.join(output, 'export', 'D.jpg')), { code: 'ENOENT' });
+    await page.keyboard.press(undoKey);
+    await page.getByText('待移入最近删除 0 张', { exact: true }).waitFor();
+    await page.keyboard.press('ArrowLeft');
+    await verifyCurrent(page, 'D.jpg');
+    await waitFor(() => page.getByRole('button', { name: '删除', exact: true }).isEnabled(),
+      'The selected frame did not become ready after undo');
+    await page.keyboard.press('z');
+    await page.getByText('待移入最近删除 1 张', { exact: true }).waitFor();
+    await application.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
+    await application.close();
+    application = undefined;
+
+    ({ application, page } = await startDesktop(profile, source, output));
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.locator('.toolbar').getByRole('button', { name: '打开文件夹', exact: true }).click();
+    const recover = page.getByRole('dialog', { name: '恢复上次暂存' });
+    await recover.getByRole('button', { name: '恢复上次未提交标记' }).click();
+    await recover.waitFor({ state: 'hidden' });
+    await page.getByText('待移入最近删除 1 张', { exact: true }).waitFor();
+    await page.keyboard.press(commitKey);
+    await page.locator('.stage-bar').waitFor({ state: 'hidden' });
+    await verifyBytes(path.join(source, '最近删除', 'D.jpg'), bytes[3]);
+    await verifyBytes(path.join(source, '收藏', 'D.jpg'), bytes[3]);
+    await verifyBytes(path.join(output, 'export', 'D.jpg'), bytes[3]);
+    await assert.rejects(fs.stat(path.join(source, 'D.jpg')), { code: 'ENOENT' });
+    const rawWithoutPreview = path.join(source, 'H.CR3');
+    await fs.writeFile(rawWithoutPreview, Buffer.from('raw thumbnail test fixture'));
+    await dropPath(page, rawWithoutPreview);
+    await currentPhoto(page).getByText(/内嵌 JPEG|内嵌预览/).waitFor();
+    await waitFor(() => page.getByRole('button', { name: '删除', exact: true }).isEnabled(),
+      'A RAW file without a preview could not be managed');
+    assert.deepEqual(errors, []);
+  } catch (failure) {
+    const state = page ? await page.locator('body').innerText().catch(() => 'unavailable') : 'unavailable';
+    throw new Error(`${failure.message}\nDesktop state:\n${state}`, { cause: failure });
+  } finally {
+    if (application) {
+      await application.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 2 }); });
+      await application.close();
+    }
+    await fs.rm(fixture, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});
+
+test('desktop refreshes a live folder, keeps the right frame, and can keep one photo from a batch', { timeout: 85000 }, async () => {
+  const fixture = await fs.mkdtemp(path.join(projectRoot, '.desktop-test-'));
+  const source = path.join(fixture, 'Images');
+  const output = path.join(fixture, 'Output');
+  let application;
+  let page;
+  try {
+    await Promise.all([fs.mkdir(source), fs.mkdir(output)]);
+    const files = Object.fromEntries([...`ABCDEFGH`].map((name, index) => [`${name}.bmp`, bitmap(40 + index * 23)]));
+    await Promise.all(Object.entries(files).map(([name, bytes]) => fs.writeFile(path.join(source, name), bytes)));
+    ({ application, page } = await startDesktop(path.join(fixture, 'profile'), source, output));
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.getByRole('heading', { name: '开始选图' }).waitFor();
+    if (process.env.QUICK_CULL_START_SCREENSHOT) await page.screenshot({ path: process.env.QUICK_CULL_START_SCREENSHOT });
+    await page.keyboard.press(openKey);
+    await verifyCurrent(page, 'A.bmp');
+    await page.keyboard.press('ArrowRight');
+    await verifyCurrent(page, 'B.bmp');
+
+    const sides = [page.getByRole('complementary', { name: '照片分组' }), page.getByRole('complementary', { name: '后续照片' })];
+    const viewport = currentPhoto(page).locator('.preview-viewport');
+    await page.keyboard.press('f');
+    for (const side of sides) await side.waitFor({ state: 'hidden' });
+    await page.keyboard.press('r');
+    await waitFor(async () => await viewport.getAttribute('data-rotation') === '90', 'The active preview did not rotate');
+    await verifyBytes(path.join(source, 'B.bmp'), files['B.bmp']);
+    await page.keyboard.press('Shift+r');
+    await waitFor(async () => await viewport.getAttribute('data-rotation') === '0', 'The reverse rotation did not restore the preview');
+    await page.keyboard.press('Space');
+    await waitFor(async () => await viewport.getAttribute('data-zoom-base') === 'pixels', 'Space did not switch to 100%');
+    await page.keyboard.press('Space');
+    await waitFor(async () => await viewport.getAttribute('data-zoom-base') === 'fit', 'Space did not switch back to fit');
+    const left = page.getByRole('region', { name: '上一张照片' });
+    await left.getByRole('img', { name: 'A.bmp' }).waitFor();
+    await page.keyboard.press('Shift+z');
+    await verifyBytes(path.join(source, '最近删除', 'A.bmp'), files['A.bmp']);
+    await verifyCurrent(page, 'B.bmp');
+    await left.getByRole('img', { name: 'C.bmp' }).waitFor();
+    await page.keyboard.press(undoKey);
+    await verifyCurrent(page, 'A.bmp');
+    await page.keyboard.press('ArrowRight');
+    await verifyCurrent(page, 'B.bmp');
+    await page.keyboard.press('Backslash');
+    for (const side of sides) await side.waitFor();
+
+    await page.getByRole('button', { name: '编辑分组' }).click();
+    const groupDialog = page.getByRole('dialog', { name: '编辑分组' });
+    await groupDialog.getByRole('button', { name: '选择文件夹' }).click();
+    await groupDialog.getByRole('textbox', { name: '数字 1 的文件夹名' }).fill('First');
+    await groupDialog.getByRole('textbox', { name: '数字 2 的文件夹名' }).fill('Second');
+    await groupDialog.getByRole('button', { name: '保存分组' }).click();
+    await groupDialog.waitFor({ state: 'hidden' });
+    const autoAdvance = page.getByRole('checkbox', { name: '归类后自动下一张' });
+    await autoAdvance.click();
+    await waitFor(() => autoAdvance.isChecked(), 'The automatic advance preference did not save');
+    await page.keyboard.press('1');
+    await verifyBytes(path.join(output, 'First', 'B.bmp'), files['B.bmp']);
+    await verifyCurrent(page, 'C.bmp');
+    await page.keyboard.press('Shift+2');
+    await verifyBytes(path.join(output, 'Second', 'C.bmp'), files['C.bmp']);
+    await verifyCurrent(page, 'C.bmp');
+
+    await fs.writeFile(path.join(source, 'C2.bmp'), bitmap(201));
+    await page.keyboard.press(refreshKey);
+    await sides[1].getByRole('button', { name: '跳至 C2.bmp' }).waitFor();
+    await verifyCurrent(page, 'C.bmp');
+    const hide = page.getByRole('button', { name: '隐藏已归类/已收藏' });
+    await hide.click();
+    await verifyCurrent(page, 'C2.bmp');
+    await hide.click();
+
+    await page.getByRole('button', { name: '选片设置', exact: true }).click();
+    const preferences = page.getByRole('dialog', { name: '选片设置' });
+    await preferences.getByRole('checkbox', { name: '自动刷新外部变动' }).check();
+    await preferences.getByRole('checkbox', { name: '显示底部快捷键提示' }).uncheck();
+    await preferences.getByRole('button', { name: '保存设置' }).click();
+    await preferences.waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('.shortcut-hints').count(), 0);
+    await fs.writeFile(path.join(source, 'D2.bmp'), bitmap(215));
+    await sides[1].getByRole('button', { name: '跳至 D2.bmp' }).waitFor();
+    await verifyCurrent(page, 'C2.bmp');
+
+    await application.evaluate(({ Menu, shell }) => {
+      globalThis.verifiedContext = [];
+      shell.showItemInFolder = (file) => globalThis.verifiedContext.push(['reveal', file]);
+      shell.openPath = async (file) => { globalThis.verifiedContext.push(['open', file]); return ''; };
+      Menu.buildFromTemplate = (template) => ({
+        popup: ({ callback }) => { template[globalThis.verifiedContext.length].click(); callback(); },
+      });
+    });
+    await viewport.click({ button: 'right' });
+    await waitFor(async () => (await application.evaluate(() => globalThis.verifiedContext)).length === 1,
+      'The image context menu did not reveal the verified original');
+    await viewport.click({ button: 'right' });
+    await waitFor(async () => (await application.evaluate(() => globalThis.verifiedContext)).length === 2,
+      'The image context menu did not open the verified original');
+    const imagePath = await fs.realpath(path.join(source, 'C2.bmp'));
+    assert.deepEqual(await application.evaluate(() => globalThis.verifiedContext), [['reveal', imagePath], ['open', imagePath]]);
+
+    await page.getByRole('button', { name: '多图精选', exact: true }).click();
+    const batch = page.getByRole('region', { name: '多图精选工作区' });
+    const cards = batch.locator('[data-batch-id]');
+    await cards.first().waitFor();
+    const groupZoom = batch.getByRole('group', { name: '整组缩放' });
+    await groupZoom.getByRole('button', { name: '100%', exact: true }).click();
+    await waitFor(async () => await batch.locator('[data-zoom-base="pixels"]').count() === await cards.count(),
+      'Every current group photo did not reach 100%');
+    await groupZoom.getByRole('button', { name: '适应窗格', exact: true }).click();
+    const groupNames = await cards.evaluateAll((items) => items.map((card) => card.getAttribute('aria-label')));
+    assert.equal(groupNames.length, 4);
+    const winner = groupNames[1];
+    const others = groupNames.filter((name) => name !== winner);
+    await batch.getByRole('button', { name: winner, exact: true }).dblclick();
+    for (const name of others) await waitFor(async () => Boolean(await fs.stat(path.join(source, '最近删除', name)).catch(() => null)),
+      `The other photo ${name} was not moved`);
+    await batch.getByText('第 2 组', { exact: true }).waitFor();
+    assert.equal((await fs.stat(path.join(source, winner))).isFile(), true);
+    await page.keyboard.press(undoKey);
+    await batch.getByText('第 1 组', { exact: true }).waitFor();
+    for (const name of others) assert.equal((await fs.stat(path.join(source, name))).isFile(), true);
+    assert.deepEqual(errors, []);
+  } catch (failure) {
+    const state = page ? await page.locator('body').innerText().catch(() => 'unavailable') : 'unavailable';
     throw new Error(`${failure.message}\nDesktop state:\n${state}`, { cause: failure });
   } finally {
     if (application) await application.close();

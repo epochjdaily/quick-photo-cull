@@ -5,14 +5,21 @@ function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
 }
 
-export function imageGeometry(frame, image, zoom, pixelRatio = 1) {
+function swapsAxes(rotation) {
+  return rotation % 180 !== 0
+}
+
+export function imageGeometry(frame, image, zoom, pixelRatio = 1, rotation = 0) {
   if (!frame.width || !frame.height || !image.width || !image.height) return null
 
-  const fit = Math.min(frame.width / image.width, frame.height / image.height)
+  const turned = swapsAxes(rotation)
+  const sourceWidth = turned ? image.height : image.width
+  const sourceHeight = turned ? image.width : image.height
+  const fit = Math.min(frame.width / sourceWidth, frame.height / sourceHeight)
   const baseScale = zoom.base === 'pixels' ? 1 / pixelRatio : fit
   const scale = baseScale * zoom.factor
-  const width = image.width * scale
-  const height = image.height * scale
+  const width = sourceWidth * scale
+  const height = sourceHeight * scale
   const left = width > frame.width
     ? clamp(frame.width / 2 - zoom.x * width, frame.width - width, 0)
     : (frame.width - width) / 2
@@ -23,8 +30,21 @@ export function imageGeometry(frame, image, zoom, pixelRatio = 1) {
   return { width, height, left, top, scale, pannable: width > frame.width + 1 || height > frame.height + 1 }
 }
 
-export function zoomAround(frame, image, zoom, point, delta, pixelRatio) {
-  const before = imageGeometry(frame, image, zoom, pixelRatio)
+export function orientedImageStyle(geometry, rotation = 0) {
+  const turned = swapsAxes(rotation)
+  const width = turned ? geometry.height : geometry.width
+  const height = turned ? geometry.width : geometry.height
+
+  return {
+    width, height,
+    left: geometry.left + (geometry.width - width) / 2,
+    top: geometry.top + (geometry.height - height) / 2,
+    transform: rotation ? `rotate(${rotation}deg)` : undefined,
+  }
+}
+
+export function zoomAround(frame, image, zoom, point, delta, pixelRatio, rotation = 0) {
+  const before = imageGeometry(frame, image, zoom, pixelRatio, rotation)
   if (!before || delta === 0) return zoom
 
   const min = zoom.base === 'fit' ? 1 : 0.05
@@ -34,7 +54,7 @@ export function zoomAround(frame, image, zoom, point, delta, pixelRatio) {
   if (zoom.base === 'fit' && factor === 1) return FIT_ZOOM
 
   const next = { ...zoom, factor }
-  const after = imageGeometry(frame, image, next, pixelRatio)
+  const after = imageGeometry(frame, image, next, pixelRatio, rotation)
   const anchorX = clamp((point.x - before.left) / before.width, 0, 1)
   const anchorY = clamp((point.y - before.top) / before.height, 0, 1)
   return {

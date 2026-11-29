@@ -1,22 +1,35 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { copyOriginal, pathKey, probe } = require('./group-copy.cjs');
+const { copyAsset, numberedName, pathKey, probe } = require('./group-copy.cjs');
 const { sourceSettings } = require('./settings-store.cjs');
-const { MANAGED, availablePath, copyExclusive, ensureManagedDirectory, fingerprint, identityAt, matchesFingerprint } = require('./managed-files.cjs');
+const { MANAGED, availablePath, copyExclusive, ensureManagedDirectory, fingerprint, identityAt, matchesFingerprint, sameIdentity } = require('./managed-files.cjs');
+const { assetFiles, ensureSourceParent, formatFor, relativeIn, verifyAsset, verifyMember } = require('./photo-assets.cjs');
 
 function within(file, directory) {
   return typeof file === 'string' && path.isAbsolute(file) && pathKey(path.dirname(file)) === pathKey(directory);
 }
 
 function media(id) {
-  return { url: `photo-preview://image/${id}`, thumbnailUrl: `photo-preview://thumbnail/${id}` };
+  return { url: `photo-preview://image/${id}`, previewUrl: `photo-preview://preview/${id}`, thumbnailUrl: `photo-preview://thumbnail/${id}` };
+}
+
+const recordParts = (record) => record.members ?? [record];
+const moveParts = (entry) => entry.members ?? [entry];
+
+async function availablePaths(directories, names) {
+  if (names.length === 1) return [await availablePath(directories[0], names[0])];
+  for (let suffix = 1; ; suffix += 1) {
+    const candidates = names.map((name, index) => path.join(directories[index], numberedName(name, suffix)));
+    if (!(await Promise.all(candidates.map(probe))).some(Boolean)) return candidates;
+  }
 }
 
 function managedEntry(record, type, available) {
   return {
     id: record.id, name: record.name, actualName: path.basename(record.path), path: record.path,
     originalPath: record.originalPath, movedAt: record.movedAt, createdAt: record.createdAt,
+    format: record.format ?? formatFor(record.path), companions: record.members?.slice(1).map((part) => ({ path: part.path, name: path.basename(part.path) })) ?? [],
     available: Boolean(available), type, ...media(record.id),
   };
 }
@@ -53,6 +66,23 @@ class ManagedLibrary {
     await this.#trashItem(file);
   }
 
+  async recycleTogether(parts) {
+    if (parts.length === 1) return this.recycle(parts[0].path);
+    const directory = await fs.mkdtemp(path.join(path.dirname(parts[0].path), '.photo-trash-'));
+    const members = parts.map((part) => ({ from: part.path, to: path.join(directory, path.basename(part.path)), originalFingerprint: part.fingerprint }));
+    try {
+      await this.#relocate(members);
+      await this.recycle(directory);
+    } catch (error) {
+      const rollback = await this.#rollback(members);
+      await fs.rmdir(directory).catch(() => {});
+      const reported = rollback.length ? new AggregateError([error, ...rollback], `成组回收未完成，请检查：${directory}`) : error;
+      reported.recoveredFingerprints = members.filter((part, index) => !sameIdentity(parts[index].fingerprint, part.originalFingerprint))
+        .map((part) => ({ path: part.from, fingerprint: part.originalFingerprint }));
+      throw reported;
+    }
+  }
+
   async favoriteFor(folder, photo) {
     const original = pathKey(photo.path);
     const matches = this.source(folder).favoriteCopies.filter((record) => pathKey(record.originalPath) === original);
@@ -86,34 +116,39 @@ class ManagedLibrary {
     throw new Error('找不到可核验的管理照片。');
   }
 
-  async addFavorite(folder, photo, verifyPhoto) {
+  async addFavorite(folder, photo, { rawCopyScope = 'both', copyStrategy = 'copy' } = {}) {
     const existing = await this.favoriteFor(folder, photo);
     if (existing) {
       await this.#requireVerified(existing, folder, 'favorites');
       return { record: existing, created: false };
     }
-    await verifyPhoto(photo);
+    await verifyAsset(photo);
     const originalFingerprint = await fingerprint(photo.path);
+    const sources = assetFiles(photo, rawCopyScope);
+    const fingerprints = new Map(await Promise.all(sources.map(async (part) => [part.path,
+      part.path === photo.path ? originalFingerprint : await fingerprint(part.path)])));
     const { directory } = await ensureManagedDirectory(folder, 'favorites', true);
-    const copied = await copyOriginal(photo, directory, verifyPhoto, { reuseExisting: false });
-    const copiedFingerprint = await fingerprint(copied.path);
-    if (copiedFingerprint.hash !== originalFingerprint.hash || copiedFingerprint.size !== originalFingerprint.size) {
-      throw failure(new Error('收藏副本的内容发生变化。'), photo.name, photo.path, copied.path);
-    }
+    const copied = await copyAsset(sources, directory, verifyMember, { reuseExisting: false, strategy: copyStrategy });
+    const members = await Promise.all(copied.files.map(async (part) => ({ path: part.path, originalPath: part.originalPath,
+      originalFingerprint: fingerprints.get(part.originalPath), fingerprint: await fingerprint(part.path) })));
     const record = {
       id: randomUUID(), name: photo.name, originalPath: photo.path, originalFingerprint,
-      path: copied.path, fingerprint: copiedFingerprint, createdAt: new Date().toISOString(),
+      path: copied.path, fingerprint: members[0].fingerprint, createdAt: new Date().toISOString(), rawCopyScope, copyStrategy,
+      format: formatFor(copied.path, members.slice(1)), ...(members.length > 1 ? { members } : {}),
     };
     try {
+      if (members.some((part) => part.fingerprint.hash !== part.originalFingerprint.hash || part.fingerprint.size !== part.originalFingerprint.size)) {
+        throw new Error('收藏副本的内容发生变化。');
+      }
       await this.edit(folder, (settings) => {
         settings.favoriteCopies.push(record);
         settings.favorites = settings.favorites.filter((name) => name !== photo.name);
         settings.managedDirectories = [...new Set([...(settings.managedDirectories ?? []), 'favorites'])];
       });
     } catch (error) {
-      if (await matchesFingerprint(copied.path, copiedFingerprint).catch(() => false)) {
-        await fs.unlink(copied.path).catch(() => {});
-      }
+      await Promise.all(members.map(async (part) => {
+        if (await matchesFingerprint(part.path, part.fingerprint).catch(() => false)) await fs.unlink(part.path).catch(() => {});
+      }));
       throw failure(error, photo.name, photo.path, copied.path);
     }
     return { record, created: true };
@@ -121,7 +156,12 @@ class ManagedLibrary {
 
   async removeFavorite(folder, record) {
     await this.#requireVerified(record, folder, 'favorites');
-    await this.recycle(record.path);
+    try {
+      await this.recycleTogether(recordParts(record));
+    } catch (error) {
+      await this.#refreshRecycled(folder, 'favoriteCopies', record.id, error.recoveredFingerprints);
+      throw error;
+    }
     await this.edit(folder, (settings) => {
       settings.favoriteCopies = settings.favoriteCopies.filter(({ id }) => id !== record.id);
     });
@@ -129,18 +169,21 @@ class ManagedLibrary {
 
   async moveToRecent(folder, photo, previous) {
     const { directory } = await ensureManagedDirectory(folder, 'recent', true);
-    const target = await availablePath(directory, photo.name);
-    const originalFingerprint = await fingerprint(photo.path);
+    const files = assetFiles(photo);
+    const targets = await availablePaths(files.map(() => directory), files.map((part) => part.name));
+    const members = await Promise.all(files.map(async (part, index) => ({ from: part.path, to: targets[index], originalFingerprint: await fingerprint(part.path) })));
+    const [primary] = members;
     const favorite = await this.favoriteFor(folder, photo);
     const id = previous?.id ?? randomUUID();
     const record = {
       id, lineageId: previous?.lineageId ?? photo.lineageId ?? id, name: previous?.name ?? photo.name,
-      originalPath: previous?.originalPath ?? photo.path, originalFingerprint,
+      originalPath: previous?.originalPath ?? photo.path, originalFingerprint: primary.originalFingerprint,
       favoriteId: favorite?.id ?? previous?.favoriteId,
       movedAt: previous?.movedAt ?? new Date().toISOString(),
-      path: target,
+      path: primary.to, format: formatFor(photo.path, files.slice(1)),
     };
-    const result = await this.#move(folder, { kind: 'delete', from: photo.path, to: target, originalFingerprint, record });
+    const result = await this.#move(folder, { kind: 'delete', ...primary, record,
+      ...(members.length > 1 ? { members: members.map((part, index) => ({ ...part, originalPath: previous?.members?.[index]?.originalPath ?? part.from })) } : {}) });
     return {
       record: this.source(folder).recent.find(({ id }) => id === record.id) ?? result.record,
       warning: result.warning,
@@ -148,11 +191,15 @@ class ManagedLibrary {
   }
 
   async restore(folder, record) {
-    if (!within(record.originalPath, folder)) throw new Error('原路径不在当前目录内。');
     await this.#requireVerified(record, folder, 'recent');
-    const target = await availablePath(folder, path.basename(record.originalPath));
-    const result = await this.#move(folder, { kind: 'restore', from: record.path, to: target, originalFingerprint: record.fingerprint, record });
-    return { path: target, fingerprint: result.fingerprint, warning: result.warning };
+    const sources = recordParts(record);
+    const directories = await Promise.all(sources.map((part) => ensureSourceParent(part.originalPath, folder, { create: true })));
+    const targets = await availablePaths(directories, sources.map((part) => path.basename(part.originalPath)));
+    const members = sources.map((part, index) => ({ from: part.path, to: targets[index], originalFingerprint: part.fingerprint,
+      originalPath: part.originalPath }));
+    const [primary] = members;
+    const result = await this.#move(folder, { kind: 'restore', ...primary, record, ...(members.length > 1 ? { members } : {}) });
+    return { path: primary.to, fingerprint: result.fingerprint, members: result.members, warning: result.warning };
   }
 
   async recover(folder) {
@@ -162,19 +209,21 @@ class ManagedLibrary {
       try {
         const { directory } = await ensureManagedDirectory(folder, 'recent');
         const movingIn = entry.kind === 'delete';
-        if (!within(entry.from, movingIn ? folder : directory) || !within(entry.to, movingIn ? directory : folder)) {
-          throw new Error('记录路径超出照片目录。');
+        const members = moveParts(entry);
+        for (const part of members) {
+          const sourceSide = movingIn ? part.from : part.to;
+          const managedSide = movingIn ? part.to : part.from;
+          if (!relativeIn(sourceSide, folder) || !within(managedSide, directory)) throw new Error('记录路径超出照片目录。');
+          await ensureSourceParent(sourceSide, folder);
         }
-        if (entry.fingerprint && await matchesFingerprint(entry.to, entry.fingerprint)) {
-          if (await matchesFingerprint(entry.from, entry.originalFingerprint)) {
-            await fs.unlink(entry.to);
-            await this.#discard(folder, entry.id);
-          } else {
-            await this.#finalize(folder, entry);
-          }
+        const complete = await Promise.all(members.map(async (part) => !await probe(part.from) && part.fingerprint &&
+          await matchesFingerprint(part.to, part.fingerprint)));
+        if (complete.every(Boolean)) {
+          await this.#finalize(folder, entry);
         } else {
+          const rollback = await this.#rollback(members);
+          if (rollback.length) throw new AggregateError(rollback, rollback.map((error) => error.message).join('。'));
           await this.#discard(folder, entry.id);
-          if (!await matchesFingerprint(entry.from, entry.originalFingerprint)) throw new Error('原路径和目标路径都无法核验，请检查文件位置。');
         }
       } catch (error) {
         warnings.push(failure(error, entry.record?.name ?? '照片', entry.from, entry.to).message);
@@ -192,15 +241,18 @@ class ManagedLibrary {
     const candidates = [];
     for (const record of this.source(folder).recent) {
       try {
-        if (within(record.path, directory) && await matchesFingerprint(record.path, record.fingerprint)) candidates.push(record);
+        const good = await Promise.all(recordParts(record).map(async (part) => within(part.path, directory) &&
+          await matchesFingerprint(part.path, part.fingerprint)));
+        if (good.every(Boolean)) candidates.push(record);
       } catch (error) {
         failed.push({ id: record.id, name: record.name, error: error.message });
       }
     }
 
-    const tracked = new Set(candidates.map((record) => pathKey(path.basename(record.path))));
+    const filesToClear = candidates.flatMap(recordParts);
+    const tracked = new Set(filesToClear.map((part) => pathKey(path.basename(part.path))));
     const now = await fs.readdir(directory);
-    const previouslyVerified = await Promise.all(candidates.map(async (record) => identityAt(await probe(record.path), record.fingerprint)));
+    const previouslyVerified = await Promise.all(filesToClear.map(async (part) => identityAt(await probe(part.path), part.fingerprint)));
     const wholeDirectory = now.length > 0 && listed.length === now.length
       && now.every((name) => tracked.has(pathKey(name))) && previouslyVerified.every(Boolean);
     if (wholeDirectory) {
@@ -214,9 +266,10 @@ class ManagedLibrary {
       for (const record of candidates) {
         try {
           await this.#requireVerified(record, folder, 'recent');
-          await this.recycle(record.path);
+          await this.recycleTogether(recordParts(record));
           cleared.push(record.id);
         } catch (error) {
+          await this.#refreshRecycled(folder, 'recent', record.id, error.recoveredFingerprints);
           failed.push({ id: record.id, name: record.name, error: error.message });
         }
       }
@@ -231,13 +284,26 @@ class ManagedLibrary {
   }
 
   async #entry(record, directory, type, exists) {
-    const active = exists && within(record.path, directory) && identityAt(await probe(record.path), record.fingerprint);
+    const active = exists && (await Promise.all(recordParts(record).map(async (part) => within(part.path, directory) &&
+      identityAt(await probe(part.path), part.fingerprint)))).every(Boolean);
     return managedEntry(record, type, active);
+  }
+
+  async #refreshRecycled(folder, collection, recordId, files) {
+    if (!files?.length) return;
+    const replacements = new Map(files.map((part) => [pathKey(part.path), part.fingerprint]));
+    const updated = (part) => ({ ...part, fingerprint: replacements.get(pathKey(part.path)) ?? part.fingerprint });
+    await this.edit(folder, (settings) => {
+      settings[collection] = settings[collection].map((record) => record.id !== recordId ? record : {
+        ...updated(record), ...(record.members && { members: record.members.map(updated) }),
+      });
+    });
   }
 
   async #requireVerified(record, folder, type) {
     const { directory, exists } = await ensureManagedDirectory(folder, type);
-    if (!exists || !within(record.path, directory) || !await matchesFingerprint(record.path, record.fingerprint)) {
+    if (!exists || !(await Promise.all(recordParts(record).map(async (part) => within(part.path, directory) &&
+      await matchesFingerprint(part.path, part.fingerprint)))).every(Boolean)) {
       throw new Error(`无法核验「${record.name}」的归属或内容，请检查：${record.path}`);
     }
   }
@@ -245,52 +311,100 @@ class ManagedLibrary {
   async #move(folder, details) {
     const entry = { ...details, id: randomUUID() };
     await this.edit(folder, (settings) => { settings.pendingMoves.push(structuredClone(entry)); });
-    let moved = false;
-    let destinationCreated = false;
+    const members = moveParts(entry);
     try {
-      const { from, to, originalFingerprint } = entry;
-      await copyExclusive(from, to);
-      destinationCreated = true;
-      entry.fingerprint = await fingerprint(to);
-      if (entry.fingerprint.hash !== originalFingerprint.hash || entry.fingerprint.size !== originalFingerprint.size) {
-        throw new Error('目标内容与原照片不一致。');
-      }
-      await this.edit(folder, (settings) => {
-        settings.pendingMoves = settings.pendingMoves.map((pending) => pending.id === entry.id ? structuredClone(entry) : pending);
+      await this.#relocate(members, async () => {
+        entry.fingerprint = members[0].fingerprint;
+        await this.edit(folder, (settings) => {
+          settings.pendingMoves = settings.pendingMoves.map((pending) => pending.id === entry.id ? structuredClone(entry) : pending);
+        });
       });
-      if (!await matchesFingerprint(from, originalFingerprint)) throw new Error('原照片在移动期间发生变化。');
-      await fs.unlink(from);
-      moved = true;
-      try {
-        await this.#finalize(folder, entry);
-      } catch (error) {
-        return { ...entry, record: { ...entry.record, fingerprint: entry.fingerprint }, warning: failure(error, entry.record.name, from, to).message };
-      }
-      return entry;
     } catch (error) {
-      if (!moved) {
-        const ownedDestination = destinationCreated && entry.fingerprint && await matchesFingerprint(entry.to, entry.fingerprint).catch(() => false);
-        if (ownedDestination) await fs.unlink(entry.to).catch(() => {});
-        await this.#discard(folder, entry.id).catch(() => {});
-      }
-      throw failure(error, entry.record.name, entry.from, entry.to);
+      const rollback = await this.#rollback(members);
+      if (!rollback.length) await this.#discard(folder, entry.id).catch(() => {});
+      else if (members.some((part) => part.fingerprint)) await this.edit(folder, (settings) => {
+        settings.pendingMoves = settings.pendingMoves.map((pending) => pending.id === entry.id ? structuredClone(entry) : pending);
+      }).catch(() => {});
+      const details = rollback.length ? new AggregateError([error, ...rollback], `${error.message}。${rollback.map((item) => item.message).join('。')}`) : error;
+      throw failure(details, entry.record.name, entry.from, entry.to);
     }
+    try {
+      await this.#finalize(folder, entry);
+    } catch (error) {
+      return { ...entry, record: this.#movedRecord(entry), warning: failure(error, entry.record.name, entry.from, entry.to).message };
+    }
+    return entry;
+  }
+
+  async #relocate(parts, journal = async () => {}) {
+    for (const part of parts) {
+      await copyExclusive(part.from, part.to);
+      part.fingerprint = await fingerprint(part.to);
+      if (part.fingerprint.hash !== part.originalFingerprint.hash || part.fingerprint.size !== part.originalFingerprint.size) {
+        throw new Error(`目标内容与原照片不一致：${part.to}`);
+      }
+      await journal();
+    }
+    for (const part of parts) {
+      if (!await matchesFingerprint(part.from, part.originalFingerprint)) throw new Error(`原照片在移动期间发生变化：${part.from}`);
+    }
+    for (const part of parts) await fs.unlink(part.from);
+  }
+
+  async #rollback(parts) {
+    const failures = [];
+    for (const part of parts) {
+      try {
+        const destinationOwned = part.fingerprint && await matchesFingerprint(part.to, part.fingerprint);
+        const sourceExists = await probe(part.from);
+        if (!sourceExists && destinationOwned) {
+          await copyExclusive(part.to, part.from);
+          const restored = await fingerprint(part.from);
+          if (restored.hash !== part.originalFingerprint.hash || restored.size !== part.originalFingerprint.size) {
+            throw new Error(`无法验证已回滚的原照片：${part.from}`);
+          }
+          part.originalFingerprint = restored;
+        } else if (!sourceExists || !await matchesFingerprint(part.from, part.originalFingerprint)) {
+          throw new Error(`原照片路径已占用或无法核验，保留候选文件：${part.from}`);
+        }
+        if (destinationOwned) await fs.unlink(part.to);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    return failures;
   }
 
   async #discard(folder, id) {
     await this.edit(folder, (settings) => { settings.pendingMoves = settings.pendingMoves.filter((entry) => entry.id !== id); });
   }
 
+  #movedRecord(entry) {
+    const record = { ...entry.record, fingerprint: entry.fingerprint };
+    if (entry.members) record.members = entry.members.map((part) => ({ path: part.to, originalPath: part.originalPath ?? part.from,
+      fingerprint: part.fingerprint, originalFingerprint: part.originalFingerprint }));
+    return record;
+  }
+
   async #finalize(folder, entry) {
     await this.edit(folder, (settings) => {
       settings.pendingMoves = settings.pendingMoves.filter(({ id }) => id !== entry.id);
       const previous = settings.recent.filter(({ id }) => id !== entry.record.id);
-      settings.recent = entry.kind === 'delete' ? [...previous, { ...entry.record, fingerprint: entry.fingerprint }] : previous;
+      settings.recent = entry.kind === 'delete' ? [...previous, this.#movedRecord(entry)] : previous;
       if (entry.kind === 'delete') settings.managedDirectories = [...new Set([...(settings.managedDirectories ?? []), 'recent'])];
       if (entry.kind === 'restore' && entry.record.favoriteId) {
         settings.favoriteCopies = settings.favoriteCopies.map((record) => record.id === entry.record.favoriteId
-          ? { ...record, originalPath: entry.to, originalFingerprint: entry.fingerprint }
+          ? { ...record, originalPath: entry.to, originalFingerprint: entry.fingerprint, ...(record.members && { members: record.members.map((member) => {
+            const restored = moveParts(entry).find((part) => pathKey(part.originalPath ?? entry.record.originalPath) === pathKey(member.originalPath));
+            return restored ? { ...member, originalPath: restored.to, originalFingerprint: restored.fingerprint } : member;
+          }) }) }
           : record);
+      }
+      if (entry.kind === 'restore') {
+        settings.groupCopies = (settings.groupCopies ?? []).map((record) =>
+          pathKey(record.originalPath) === pathKey(entry.record.originalPath) &&
+          ['device', 'inode', 'size', 'modified'].every((key) => record.originalFingerprint?.[key] === entry.record.originalFingerprint?.[key])
+            ? { ...record, originalPath: entry.to, originalFingerprint: entry.fingerprint } : record);
       }
     });
   }

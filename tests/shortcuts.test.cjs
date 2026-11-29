@@ -5,6 +5,8 @@ const {
   DEFAULT_GROUP_ORDER,
   defaultShortcuts,
   migrateShortcuts,
+  resolveShortcutAction,
+  shortcutAlias,
   shortcutFromEvent,
   validateGroupShortcuts,
   validateShortcuts,
@@ -19,6 +21,7 @@ test('defaults validate and rely on exact key combinations', () => {
   assert.equal(shortcutFromEvent({ key: '4', code: 'Numpad4' }), '4');
   assert.equal(shortcutFromEvent({ key: '!', code: 'Digit1', shiftKey: true }), 'Shift+1');
   assert.equal(shortcutFromEvent({ key: '{', code: 'BracketLeft', shiftKey: true }), 'Shift+[');
+  assert.equal(shortcutFromEvent({ key: '?', code: 'Slash', shiftKey: true }), 'Shift+/');
   assert.equal(shortcutFromEvent({ key: '+', code: 'NumpadAdd', ctrlKey: true }), 'Ctrl+Plus');
 });
 
@@ -33,6 +36,11 @@ test('shortcut remapping normalizes modifiers and validates conflicts', () => {
 test('undo follows platform conventions and adding defaults preserves older assignments', () => {
   const mac = defaultShortcuts('darwin');
   assert.equal(validateShortcuts(mac, 'darwin').undo, 'Meta+Z');
+  assert.equal(validateShortcuts(mac, 'darwin').refresh, 'Meta+R');
+  assert.equal(mac.openFolder, 'Meta+O');
+  assert.equal(migrateShortcuts({ openFolder: 'Ctrl+O' }, 'darwin').openFolder, 'Meta+O');
+  assert.equal(migrateShortcuts({ openFolder: 'Ctrl+O' }, 'darwin', ['Meta+O']).openFolder, 'Ctrl+O');
+  assert.throws(() => validateShortcuts({ ...mac, favorite: 'Meta+R' }, 'darwin'), /系统/);
   assert.equal(defaultShortcuts('win32').undo, 'Ctrl+Z');
   assert.throws(() => validateShortcuts({ ...mac, undo: 'Ctrl+Z', delete: 'Meta+Z' }, 'darwin'), /系统/);
   const legacy = migrateShortcuts({ delete: 'Ctrl+Z', previous: 'ArrowUp', favorite: 'Space' }, 'win32');
@@ -42,7 +50,33 @@ test('undo follows platform conventions and adding defaults preserves older assi
   assert.notEqual(legacy.undo, legacy.delete);
   assert.notEqual(legacy.batchUp, legacy.previous);
   assert.notEqual(legacy.batchSelect, legacy.favorite);
-  assert.equal(new Set(Object.values(legacy)).size, Object.keys(legacy).length);
+  assert.notEqual(legacy.pairZoom, legacy.favorite);
+  assert.deepEqual(validateShortcuts(legacy, 'win32'), legacy);
+});
+
+test('independent modes share Space without masking active or explicitly assigned controls', () => {
+  assert.equal(resolveShortcutAction(DEFAULT_SHORTCUTS, 'Space', 'pair'), 'pairZoom');
+  assert.equal(resolveShortcutAction(DEFAULT_SHORTCUTS, 'Space', 'batch'), 'batchSelect');
+  assert.equal(resolveShortcutAction(DEFAULT_SHORTCUTS, 'Space', 'recent'), undefined);
+  assert.equal(resolveShortcutAction(DEFAULT_SHORTCUTS, 'F', 'batch'), 'immersive');
+  assert.equal(resolveShortcutAction(DEFAULT_SHORTCUTS, 'Shift+Z', 'batch'), undefined);
+  assert.equal(shortcutAlias('help', DEFAULT_SHORTCUTS, {}, 'recent'), 'Shift+/');
+  assert.equal(shortcutAlias('help', DEFAULT_SHORTCUTS, { bindings: { 'Shift+/': '留档' } }, 'pair'), undefined);
+  assert.equal(shortcutAlias('immersive', { ...DEFAULT_SHORTCUTS, favorite: '\\' }, {}, 'pair'), undefined);
+  assert.equal(shortcutAlias('immersive', DEFAULT_SHORTCUTS, {}, 'pair'), '\\');
+  assert.throws(() => validateGroupShortcuts({ bindings: { Space: '重复' } }), /适应窗格/);
+});
+
+test('new photo commands recognize operators and preserve existing group bindings during migration', () => {
+  assert.equal(defaultShortcuts('win32').commitStaging, 'Ctrl+Enter');
+  assert.equal(defaultShortcuts('darwin').commitStaging, 'Meta+Enter');
+  assert.deepEqual([DEFAULT_SHORTCUTS.pin, DEFAULT_SHORTCUTS.promotePin, DEFAULT_SHORTCUTS.info,
+    DEFAULT_SHORTCUTS.burst, DEFAULT_SHORTCUTS.clipping], ['P', 'Shift+P', 'I', 'B', 'H']);
+  const occupied = ['P', 'Shift+P', 'I', 'B', 'H', 'Ctrl+Enter'];
+  const old = migrateShortcuts({ delete: 'Z', favorite: 'X' }, 'win32', occupied);
+  assert.ok(Object.values(old).every((binding) => !occupied.includes(binding)));
+  assert.throws(() => validateGroupShortcuts({ bindings: { P: '选中照片' } }), /锁定参考图/);
+  assert.throws(() => validateGroupShortcuts({ bindings: { Tab: '选中照片' } }), /请录入/);
 });
 
 test('group shortcut rows use keyboard order and recognize arbitrary nonconflicting bindings', () => {
