@@ -226,7 +226,9 @@ test('recursive RAW/JPG pairs restore both members to their original relative fo
   const reloaded = await reopened.openFolder(source);
   const pairedAgain = reloaded.photos.find((item) => item.name === 'A.JPG');
   assert.deepEqual(pairedAgain.groupShortcuts, ['1']);
-  assert.deepEqual((await reopened.setView({ filter: 'grouped' })).photos.map((photo) => photo.name), ['A.JPG']);
+  const groupedView = await reopened.setView({ filter: 'grouped' });
+  await reopened.flushPositions();
+  assert.deepEqual(groupedView.photos.map((photo) => photo.name), ['A.JPG']);
 
   const deletion = await reopened.deletePhoto(pairedAgain.id);
   assert.equal(deletion.entry.companions.length, 1);

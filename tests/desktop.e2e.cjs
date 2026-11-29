@@ -242,6 +242,8 @@ test('desktop culls, restores, groups, and compares a selected batch', { timeout
     await currentPhoto(reopened.page).getByText('已收藏', { exact: true }).waitFor();
     await reopened.page.getByRole('button', { name: /归类到小林/ }).waitFor();
     assert.match(await reopened.page.getByRole('button', { name: '删除', exact: true }).getAttribute('title'), /D/);
+    await waitFor(() => reopened.page.getByRole('button', { name: '取消收藏', exact: true }).isEnabled(),
+      'The restored photo did not become ready for favorite operations');
     await reopened.page.keyboard.press('c');
     await currentPhoto(reopened.page).getByText('已收藏', { exact: true }).waitFor({ state: 'hidden' });
 

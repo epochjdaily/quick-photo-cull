@@ -54,9 +54,10 @@ export function PreviewImage({
   const failed = medium.failed && !image
   const raw = photo.raw === true || /\.(?:arw|cr[23]|nef|raf|dng|orf|rw2)$/i.test(photo.name)
 
-  useEffect(() => {
-    if (image || failed) onReady?.(photo.id, { failed })
-  }, [Boolean(image), failed, photo.id, onReady])
+  const ready = Boolean(imageStyle)
+  useLayoutEffect(() => {
+    if (ready || failed) onReady?.(photo.id, { failed })
+  }, [ready, failed, photo.id, onReady])
 
   useLayoutEffect(() => {
     const element = viewport.current
