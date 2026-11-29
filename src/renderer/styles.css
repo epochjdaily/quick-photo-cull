@@ -303,3 +303,68 @@ kbd { display: inline-flex; width: max-content; max-width: 100%; align-items: ce
 @media (prefers-reduced-motion: reduce) {
   .busy-spinner { animation: none; }
 }
+
+.app-header { min-width: 0; }
+.workflow-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 48px; padding: 5px 15px; border-bottom: 1px solid var(--line); background: #202223; }
+.workflow-modes, .workflow-management { display: flex; align-items: center; min-width: 0; gap: 7px; }
+.workflow-bar .button { min-height: 32px; padding-inline: 9px; font-size: 13px; }
+.workflow-bar [aria-pressed="true"], .workflow-bar [aria-expanded="true"] { border-color: #75604e; background: #302b27; color: var(--light-accent); }
+.workflow-undo kbd { min-height: 22px; font-size: 11px; }
+.workflow-undo-label { min-width: 0; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.group-heading-actions { display: flex; align-items: center; }
+.group-entry { position: relative; display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) auto; }
+.group-entry .group-row { grid-template-columns: minmax(28px, auto) minmax(0, 1fr) auto; }
+.group-entry .group-row kbd { display: inline-block; max-width: 80px; overflow: hidden; text-align: center; text-overflow: ellipsis; }
+.group-menu { position: relative; padding-right: 6px; }
+.group-menu summary { display: grid; place-items: center; width: 27px; height: 30px; color: var(--muted); cursor: pointer; font-size: 16px; list-style: none; border-radius: 4px; }
+.group-menu summary::-webkit-details-marker { display: none; }
+.group-menu summary:hover, .group-menu[open] summary { color: #fff; background: var(--button); }
+.group-menu .button { position: absolute; z-index: 3; top: 31px; right: 7px; min-height: 34px; box-shadow: 0 6px 16px #0009; font-size: 12px; }
+.group-edit-grid--record .group-edit-row { gap: 6px; }
+.group-edit-grid--record .record-key { width: 98px; min-width: 76px; padding-inline: 5px; }
+.group-edit-grid--record .record-key kbd { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.group-add { margin-top: 15px; }
+
+.batch-workspace { position: relative; display: flex; min-width: 0; min-height: 0; overflow: hidden; }
+.batch-workspace > :first-child { flex: 1; }
+.app-shell:has(.batch-workspace) .notices { bottom: calc(var(--status-height) + 72px); }
+.app-shell:has(.batch-workspace) .notice { pointer-events: none; }
+.app-shell:has(.batch-workspace) .notice .icon-button { pointer-events: auto; }
+.batch-group-drawer { position: absolute; display: flex; z-index: 3; inset: 0 auto 0 0; width: min(286px, 78vw); box-shadow: 7px 0 25px #0008; }
+.batch-group-drawer > .group-panel { width: 100%; }
+
+.management-view { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 18px 22px 15px; }
+.management-heading { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-bottom: 15px; border-bottom: 1px solid var(--line); }
+.management-title { display: grid; gap: 4px; flex: 1; min-width: 145px; }
+.management-title h2 { font-size: 21px; }
+.management-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.management-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.management-clear { color: var(--danger); }
+.management-message { display: flex; gap: 8px; align-items: center; padding: 10px 4px; color: var(--light-accent); font-size: 13px; }
+.management-message--error, .managed-warning { color: var(--danger); }
+.management-empty { display: grid; flex: 1; place-content: center; justify-items: center; gap: 13px; color: var(--muted); }
+.managed-list { display: grid; align-content: start; overflow: auto; min-width: 0; min-height: 0; }
+.managed-row { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 10px 8px 10px 2px; border-bottom: 1px solid var(--line); }
+.managed-row input { flex: none; accent-color: var(--accent); width: 16px; height: 16px; }
+.managed-thumbnail { flex: none; width: 81px; height: 56px; display: grid; place-items: center; background: #1d2021; color: var(--soft); }
+.managed-thumbnail img { width: 100%; height: 100%; object-fit: contain; }
+.managed-file { display: grid; flex: 1; min-width: 0; gap: 3px; font-size: 14px; }
+.managed-file > :is(strong, span, small) { display: block; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.managed-file > span, .managed-file > small:not(.managed-warning), .managed-time { color: var(--muted); font-size: 12px; }
+.managed-time { text-align: right; }
+.managed-confirm-path { margin-top: 11px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.button--danger { border-color: #995c54; background: #512c28; color: #ffd5cd; }
+
+@media (max-width: 900px) {
+  .workflow-bar { align-items: flex-start; flex-wrap: wrap; }
+  .workflow-undo-label { max-width: 190px; }
+  .group-entry .group-row kbd { max-width: 53px; }
+}
+@media (max-width: 580px) {
+  .app-shell:has(.batch-workspace) .notices { bottom: 100px; }
+  .workflow-management { max-width: 100%; }
+  .workflow-undo-label, .managed-time { display: none; }
+  .group-edit-grid--record { grid-template-columns: 1fr; }
+  .management-view { padding-inline: 10px; }
+}

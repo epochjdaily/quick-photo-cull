@@ -1,6 +1,6 @@
 {
   "name": "quick-photo-cull",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": true,
   "description": "A keyboard-first desktop application for comparing and sorting local photos.",
   "author": "QuickPhotoCull contributors",

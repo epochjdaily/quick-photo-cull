@@ -1,14 +1,27 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { DEFAULT_SHORTCUTS, validateShortcuts } = require('../shared/shortcuts.cjs');
+const { DEFAULT_GROUP_ORDER, defaultShortcuts, migrateShortcuts } = require('../shared/shortcuts.cjs');
 
-function emptySettings() {
-  return { version: 1, shortcuts: { ...DEFAULT_SHORTCUTS }, sources: {} };
+function emptySettings(platform) {
+  return { version: 2, shortcuts: defaultShortcuts(platform), sources: {} };
 }
 
 function sourceSettings(settings, folder) {
-  return settings.sources[folder] ?? { groups: { outputRoot: '', bindings: {} }, favorites: [] };
+  const saved = settings.sources[folder] ?? {};
+  const groups = saved.groups ?? {};
+  return {
+    ...saved,
+    groups: {
+      outputRoot: groups.outputRoot ?? '',
+      bindings: groups.bindings ?? {},
+      order: groups.order ?? [...new Set([...DEFAULT_GROUP_ORDER, ...Object.keys(groups.bindings ?? {})])],
+    },
+    favorites: Array.isArray(saved.favorites) ? saved.favorites : [],
+    favoriteCopies: Array.isArray(saved.favoriteCopies) ? saved.favoriteCopies : [],
+    recent: Array.isArray(saved.recent) ? saved.recent : [],
+    pendingMoves: Array.isArray(saved.pendingMoves) ? saved.pendingMoves : [],
+  };
 }
 
 class SettingsStore {
@@ -16,9 +29,11 @@ class SettingsStore {
   #loading;
   #settings;
   #writes = Promise.resolve();
+  #platform;
 
-  constructor(dataDir) {
+  constructor(dataDir, platform = process.platform) {
     this.#file = path.join(dataDir, 'photo-settings.json');
+    this.#platform = platform;
   }
 
   async read() {
@@ -40,7 +55,7 @@ class SettingsStore {
 
       await fs.mkdir(directory, { recursive: true });
       try {
-        await fs.writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+        await fs.writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { flag: 'wx', mode: 0o600, flush: true });
         await fs.rename(temporary, this.#file);
       } finally {
         await fs.unlink(temporary).catch(() => {});
@@ -59,16 +74,17 @@ class SettingsStore {
       content = await fs.readFile(this.#file, 'utf8');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
-      this.#settings = emptySettings();
+      this.#settings = emptySettings(this.#platform);
       return;
     }
 
     try {
       const parsed = JSON.parse(content);
-      if (parsed.version !== 1 || !parsed.sources || typeof parsed.sources !== 'object' || Array.isArray(parsed.sources)) {
+      if (![1, 2].includes(parsed.version) || !parsed.sources || typeof parsed.sources !== 'object' || Array.isArray(parsed.sources)) {
         throw new Error('设置文件格式不受支持');
       }
-      parsed.shortcuts = validateShortcuts({ ...DEFAULT_SHORTCUTS, ...parsed.shortcuts });
+      parsed.shortcuts = migrateShortcuts(parsed.shortcuts, this.#platform);
+      parsed.version = 2;
       this.#settings = parsed;
     } catch (error) {
       throw new Error(`无法读取本机设置：${error.message}`, { cause: error });

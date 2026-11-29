@@ -1,4 +1,5 @@
 const path = require('node:path');
+const { lstat } = require('node:fs/promises');
 const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, shell } = require('electron');
 const { PhotoService } = require('../main/photo-service.cjs');
@@ -10,7 +11,10 @@ let mainWindow;
 let quitting = false;
 const thumbnails = new Map();
 const pendingWrites = new Set();
-const writeActions = new Set(['save-shortcuts', 'save-groups', 'toggle-favorite', 'copy-to-group', 'delete-photo']);
+const writeActions = new Set([
+  'save-shortcuts', 'save-groups', 'toggle-favorite', 'copy-to-group', 'delete-photo',
+  'restore-recent', 'clear-recent', 'list-recent', 'list-favorites', 'commit-batch', 'record-draft', 'undo',
+]);
 
 function thumbnailFor(id, filePath) {
   const saved = thumbnails.get(id);
@@ -54,20 +58,53 @@ async function chooseDirectory(window, title) {
 }
 
 function registerHandlers(service) {
+  const openedFolders = new Set();
+
+  function photoWithMedia(photo) {
+    return { ...photo, thumbnailUrl: `${previewScheme}://thumbnail/${photo.id}` };
+  }
+
+  async function openFolder(directory) {
+    const loading = service.openFolder(directory);
+    // Opening an older folder can copy favorites or finish a pending filesystem move.
+    pendingWrites.add(loading);
+    try {
+      const opened = await loading;
+      openedFolders.add(opened.path);
+      thumbnails.clear();
+      return { ...opened, photos: opened.photos.map(photoWithMedia) };
+    } finally {
+      pendingWrites.delete(loading);
+    }
+  }
+
+  async function openManagedDirectory(kind) {
+    let directory;
+    if (kind === 'recent') directory = (await service.listRecent()).path;
+    else if (kind === 'favorites') directory = (await service.listFavorites()).path;
+    else throw new Error('无法识别这个管理文件夹。');
+
+    const directoryInfo = directory && await lstat(directory).catch(() => null);
+    if (!directoryInfo?.isDirectory() || directoryInfo.isSymbolicLink()) {
+      throw new Error('此管理文件夹还没有创建，或已被移动。');
+    }
+    const error = await shell.openPath(directory);
+    if (error) throw new Error(error);
+    return true;
+  }
+
   const handlers = {
     'get-shortcuts': () => service.getShortcuts(),
     'save-shortcuts': (_window, shortcuts) => service.saveShortcuts(shortcuts),
     'choose-folder': async (window) => {
       const directory = await chooseDirectory(window, '打开源照片文件夹');
-      if (!directory) return null;
-      const opened = await service.openFolder(directory);
-      thumbnails.clear();
-      const photos = opened.photos.map((photo) => ({
-        ...photo,
-        thumbnailUrl: `${previewScheme}://thumbnail/${photo.id}`,
-      }));
-      return { ...opened, photos };
+      return directory ? openFolder(directory) : null;
     },
+    'reopen-folder': (_window, directory) => {
+      if (!openedFolders.has(directory)) throw new Error('请通过打开文件夹选择这个目录。');
+      return openFolder(directory);
+    },
+    'open-group': async (_window, shortcut) => openFolder(await service.getGroupPath(shortcut)),
     'choose-output-folder': (window) => chooseDirectory(window, '选择输出根目录'),
     'save-groups': (_window, groups) => service.saveGroups(groups),
     'toggle-favorite': (_window, id) => service.toggleFavorite(id),
@@ -76,6 +113,28 @@ function registerHandlers(service) {
       const result = await service.deletePhoto(id);
       thumbnails.delete(id);
       return result;
+    },
+    'list-recent': () => service.listRecent(),
+    'list-favorites': (_window, options) => service.listFavorites(options),
+    'restore-recent': async (_window, selection) => {
+      const result = await service.restoreRecent(selection);
+      return { ...result, restored: result.restored.map((entry) => ({ ...entry, photo: photoWithMedia(entry.photo) })) };
+    },
+    'clear-recent': () => service.clearRecent(),
+    'open-managed-directory': (_window, kind) => openManagedDirectory(kind),
+    'commit-batch': async (window, selection) => {
+      const result = await service.commitBatch(selection, (progress) => {
+        if (!window.isDestroyed()) window.webContents.send('photos:batch-progress', progress);
+      });
+      for (const id of result.moved) thumbnails.delete(id);
+      return result;
+    },
+    'record-draft': (_window, context) => service.recordDraft(context),
+    'get-undo': () => service.getUndo(),
+    'undo': async () => {
+      const result = await service.undo();
+      for (const id of result.removed) thumbnails.delete(id);
+      return { ...result, restored: result.restored.map(photoWithMedia) };
     },
   };
 
@@ -139,7 +198,12 @@ if (!app.requestSingleInstanceLock()) {
   void app.whenReady().then(() => {
     if (process.platform === 'win32') app.setAppUserModelId('app.quickphotocull.desktop');
     if (process.platform === 'darwin') {
-      Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }]));
+      // Leave Command+Z available to the workspace; focused inputs handle native editing.
+      Menu.setApplicationMenu(Menu.buildFromTemplate([
+        { role: 'appMenu' },
+        { label: '编辑', submenu: [{ role: 'redo' }, { type: 'separator' }, { role: 'cut' },
+          { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+      ]));
     } else {
       Menu.setApplicationMenu(null);
     }

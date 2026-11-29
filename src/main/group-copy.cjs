@@ -19,7 +19,7 @@ function sameInode(first, second) {
   return first.ino !== 0n && first.dev === second.dev && first.ino === second.ino;
 }
 
-function validateGroupConfig(config) {
+function validateGroupConfig(config, sourceFolder) {
   const outputRoot = config?.outputRoot ?? '';
   if (typeof outputRoot !== 'string' || (outputRoot && !path.isAbsolute(outputRoot))) {
     throw new Error('请选择有效的输出根目录。');
@@ -32,21 +32,24 @@ function validateGroupConfig(config) {
 
   const bindings = {};
   const names = new Set();
-  for (const [digit, value] of Object.entries(values)) {
-    if (!/^[0-9]$/.test(digit) || typeof value !== 'string') {
-      throw new Error('分组快捷键只能使用数字 0–9。');
+  for (const [shortcut, value] of Object.entries(values)) {
+    if (!shortcut || typeof value !== 'string') {
+      throw new Error('分组需要有效快捷键和文件夹名。');
     }
     if (!value.trim()) continue;
     if (value.length > 255 || /[<>:"/\\|?*\x00-\x1F]/u.test(value) || /[. ]$/u.test(value) || windowsReservedName.test(value)) {
-      throw new Error(`数字 ${digit} 的文件夹名无效：${value}`);
+      throw new Error(`分组 ${shortcut} 的文件夹名无效：${value}`);
     }
     const key = foldedName(value);
-    if (names.has(key)) throw new Error(`每个数字需要不同的文件夹名：${value}`);
+    if (names.has(key)) throw new Error(`每个分组需要不同的文件夹名：${value}`);
+    if (sourceFolder && outputRoot && pathKey(outputRoot) === pathKey(sourceFolder) && ['最近删除', '收藏'].includes(key)) {
+      throw new Error(`「${value}」保留给应用管理功能。`);
+    }
     names.add(key);
-    bindings[digit] = value;
+    bindings[shortcut] = value;
   }
   if (names.size && !outputRoot) throw new Error('请先选择输出根目录。');
-  return { outputRoot, bindings };
+  return { outputRoot, bindings, order: config?.order };
 }
 
 async function resolveGroupDirectory(outputRoot, name, sourceFolder, { create = true } = {}) {
@@ -125,7 +128,7 @@ function numberedName(photoName, index) {
   return `${shortened}${suffix}`;
 }
 
-async function copyOriginal(photo, target, verifySource) {
+async function copyOriginal(photo, target, verifySource, { reuseExisting = true } = {}) {
   const before = await verifySource(photo);
   const indexedSuffixes = new Map();
   const extension = path.extname(photo.name);
@@ -143,6 +146,7 @@ async function copyOriginal(photo, target, verifySource) {
   let sourceHash;
   let hashPath = photo.path;
   const canReuse = async (candidate) => {
+    if (!reuseExisting) return false;
     const info = await probe(candidate);
     if (!info?.isFile() || info.size !== before.size) return false;
     sourceHash ??= await sha256(hashPath);
@@ -191,4 +195,4 @@ async function copyOriginal(photo, target, verifySource) {
   }
 }
 
-module.exports = { copyOriginal, pathKey, resolveGroupDirectory, unchanged, validateGroupConfig };
+module.exports = { copyOriginal, numberedName, pathKey, probe, resolveGroupDirectory, sha256, unchanged, validateGroupConfig };

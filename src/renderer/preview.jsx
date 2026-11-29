@@ -20,7 +20,7 @@ export const Preview = memo(function Preview({ side, photo, zoom, setZoom, onRea
   )
 })
 
-function PreviewImage({ photo, zoom, setZoom, onReady }) {
+export function PreviewImage({ photo, zoom, setZoom, onReady }) {
   const viewport = useRef(null)
   const drag = useRef(null)
   const [dragging, setDragging] = useState(false)
