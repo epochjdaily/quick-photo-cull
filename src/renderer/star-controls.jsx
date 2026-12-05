@@ -44,16 +44,19 @@ export function StarControls({ workspace }) {
 }
 
 export function StarEmpty({ workspace }) {
-  const { starStage, viewOptions, photos } = workspace
+  const { starStage, viewOptions, photos, unfilteredStarMatches } = workspace
   const next = starStage === 'first' ? 'second' : starStage === 'second' ? 'third' : 'all'
   const nextRound = rounds.find((round) => round.id === next)
+  const format = { raw: '仅 RAW', jpg: '仅 JPG' }[viewOptions.format]
+  const otherFormats = Boolean(format && !photos.length && unfilteredStarMatches > 0)
   return <div className="folder-placeholder">
     <div className="folder-placeholder__contents">
       <h2>{starStage === 'all' ? '没有符合条件的照片' : '本轮暂无待筛照片'}</h2>
+      {format && <p>当前范围：{format}</p>}
       <div className="star-controls__group">
-        {viewOptions.format !== 'all' && <button type="button" className="button" onClick={() => workspace.changeView({ format: 'all' })}>显示全部格式</button>}
+        {format && <button type="button" className={otherFormats ? 'button button--primary' : 'button'} onClick={() => workspace.changeView({ format: 'all' })}>显示全部格式</button>}
         {starStage === 'all' && workspace.starFilter !== 'all' && <button type="button" className="button" onClick={() => workspace.setStarFilter('all')}>清除星级筛选</button>}
-        {starStage !== 'all' && !photos.length && <button type="button" className="button button--primary"
+        {starStage !== 'all' && !photos.length && <button type="button" className={otherFormats ? 'button' : 'button button--primary'}
           onClick={() => workspace.setStarStage(next)}>{nextRound ? `进入${nextRound.name}` : '查看全部照片'}</button>}
       </div>
     </div>

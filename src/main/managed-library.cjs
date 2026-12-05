@@ -176,9 +176,11 @@ class ManagedLibrary {
     const [primary] = members;
     const favorite = await this.favoriteFor(folder, photo);
     const id = previous?.id ?? randomUUID();
+    const originalPath = previous?.originalPath ?? photo.path;
     const record = {
       id, lineageId: previous?.lineageId ?? photo.lineageId ?? id, name: previous?.name ?? photo.name,
-      originalPath: previous?.originalPath ?? photo.path, originalFingerprint: primary.originalFingerprint,
+      originalPath, originalFingerprint: primary.originalFingerprint,
+      ...(originalPath !== photo.path && { lastOriginalPath: photo.path }),
       favoriteId: favorite?.id ?? previous?.favoriteId,
       movedAt: previous?.movedAt ?? new Date().toISOString(),
       path: primary.to, format: formatFor(photo.path, files.slice(1)),
@@ -383,8 +385,11 @@ class ManagedLibrary {
 
   #movedRecord(entry) {
     const record = { ...entry.record, fingerprint: entry.fingerprint };
-    if (entry.members) record.members = entry.members.map((part) => ({ path: part.to, originalPath: part.originalPath ?? part.from,
-      fingerprint: part.fingerprint, originalFingerprint: part.originalFingerprint }));
+    if (entry.members) record.members = entry.members.map((part) => {
+      const originalPath = part.originalPath ?? part.from;
+      return { path: part.to, originalPath, fingerprint: part.fingerprint, originalFingerprint: part.originalFingerprint,
+        ...(originalPath !== part.from && { lastOriginalPath: part.from }) };
+    });
     return record;
   }
 

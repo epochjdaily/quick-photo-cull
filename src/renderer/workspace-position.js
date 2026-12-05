@@ -9,14 +9,40 @@ export function photoKey(photo) {
   return photo?.path || photo?.name || ''
 }
 
-export function batchContext({ batch, photos }) {
-  return { ...batch, startKey: photoKey(photos[batch.start]) }
+export function batchContext({ batch, photos }, group, scope) {
+  const { size, number, start, focusKey, visited } = batch
+  return { size, number, start, focusKey, startKey: photoKey(photos[start]),
+    groupKeys: group.map(photoKey), visitedKeys: visited[number] ?? null, ...scope }
 }
 
-export function positionBatch(state, context) {
-  const { startKey, start, ...values } = context
-  const exact = state.photos.findIndex((photo) => photoKey(photo) === startKey)
-  return { ...state.batch, ...values, start: exact < 0 ? Math.min(start, Math.max(0, state.photos.length - 1)) : exact }
+export function batchDraftContext(batch, group) {
+  return Object.fromEntries(group.map((photo) => {
+    const key = photoKey(photo)
+    return [key, batch.drafts[key] ?? null]
+  }))
+}
+
+export function restoreBatchDrafts(drafts, context, restoredKeys = {}) {
+  const next = { ...drafts }
+  for (const [key, value] of Object.entries(context)) {
+    const restored = restoredKeys[key] ?? key
+    if (value === null) delete next[restored]
+    else next[restored] = value
+  }
+  return next
+}
+
+export function positionBatch(state, context, restoredKeys = {}) {
+  const { startKey, start, size, number, focusKey, groupKeys, visitedKeys, scopeKeys = null } = context
+  const restoredKey = (key) => restoredKeys[key] ?? key
+  const exact = state.photos.findIndex((photo) => photoKey(photo) === restoredKey(startKey))
+  const sameScope = state.batch.size === size && state.batch.scopeKeys === scopeKeys
+  const visited = sameScope ? { ...state.batch.visited } : {}
+  if (visitedKeys) visited[number] = visitedKeys.map(restoredKey)
+  else delete visited[number]
+  const updatedScope = scopeKeys && Object.keys(restoredKeys).length ? scopeKeys.map(restoredKey) : scopeKeys
+  return { ...state.batch, size, number, focusKey: restoredKey(focusKey), scopeKeys: updatedScope, visited, onlyKeys: groupKeys.map(restoredKey),
+    start: exact < 0 ? Math.min(start, Math.max(0, state.photos.length - 1)) : exact }
 }
 
 function relativeName(photo) {
@@ -207,6 +233,22 @@ export function replacePhotos(state, photos, preferredPair) {
     batch: { ...batch, start },
     selection: state.selection + Number(previousPhoto?.id !== currentPhoto?.id || previousPhoto?.url !== currentPhoto?.url),
   }
+}
+
+export function applyPhotoPatches(photos, patches, sortView) {
+  if (!patches.length) return photos
+  const changed = new Map(patches.map(({ id, photo }) => [id, photo]))
+  const compare = (left, right) => compareViewPhotos(left, right, sortView)
+  const upserts = [...changed.values()].filter(Boolean).sort(compare)
+  const updated = []
+  let next = 0
+  for (const photo of photos) {
+    if (changed.has(photo.id)) continue
+    while (next < upserts.length && compare(upserts[next], photo) < 0) updated.push(upserts[next++])
+    updated.push(photo)
+  }
+  while (next < upserts.length) updated.push(upserts[next++])
+  return updated
 }
 
 export function mergePhotos(state, { restored = [], removed = [], favorites = [] }, preferredPair) {

@@ -16,7 +16,9 @@
     "dev": "node scripts/dev.mjs",
     "dev:renderer": "vite",
     "test": "node --test tests/*.test.cjs",
+    "typecheck": "tsc --noEmit --strict --allowJs --module NodeNext --target es2022 --skipLibCheck src/shared/workspace-view.js src/shared/stage-intent.js",
     "test:desktop": "node --test tests/desktop.e2e.cjs",
+    "bench:preview": "node scripts/benchmark-preview.cjs",
     "dist:win": "npm run build && electron-builder --win --x64 --publish never",
     "dist:mac": "npm run build && electron-builder --mac --publish never"
   },
@@ -32,6 +34,7 @@
     "electron": "45.5.0",
     "electron-builder": "26.18.0",
     "playwright": "1.65.1",
+    "typescript": "5.9.3",
     "vite": "8.4.0"
   }
 }

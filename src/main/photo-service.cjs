@@ -10,17 +10,34 @@ const { copyAsset, pathKey, probe, resolveGroupDirectory, validateGroupConfig } 
 const { MANAGED, fileIdentity, fingerprint, identityAt, matchesFingerprint, sameIdentity } = require('./managed-files.cjs');
 const { ManagedLibrary, managedEntry, media } = require('./managed-library.cjs');
 const { assetFiles, filesForFormat, formatFor, scanAssets, scanLeafAssets, verifyAsset, verifyMember } = require('./photo-assets.cjs');
-const { emptyRating, memberRatingKeys, memberRatings, ratingCounts,
-  restoreRating, sameRating, updatedRating, validateRatingChanges } = require('./photo-ratings.cjs');
+const { addIndexedPhoto, applyIndexedRating, buildRatingIndex, emptyRating, hasLegacyRating, hasRatingRecords,
+  memberRatings, migrateLegacyRatings, ratingKey, ratingMatchCount, removeIndexedPhoto, replaceIndexedPhotos, restoreRating, restoredMemberRatings,
+  sameRating, updatedRating, validateRatingChanges } = require('./photo-ratings.cjs');
 const { RatingStore } = require('./rating-store.cjs');
 const { readPhotoMetadata } = require('./photo-metadata.cjs');
 const { prepareOriginalExport } = require('./original-export.cjs');
 const { isRawFile } = require('./raw-preview.cjs');
 const { exportSidecars } = require('./xmp-export.cjs');
+const { changeLimit } = require('./folder-watch.cjs');
 const { SourceHistory, canonicalDirectory, isKnownDirectory } = require('./source-history.cjs');
 
 function effectiveFormat(view) {
   return view.workspace === 'stars' ? view.format : 'all';
+}
+
+function viewForDrop(session, selectedPath) {
+  const { view } = session;
+  if (!selectedPath || session.managedView || view.workspace !== 'stars') return view;
+  const photo = session.photos.values().find((asset) => asset.path === selectedPath ||
+    asset.companions.some((member) => member.path === selectedPath));
+  if (!photo) return view;
+
+  let format = view.format;
+  if (filesForFormat(photo, format)[0]?.path !== selectedPath) {
+    if (isRawFile(selectedPath)) format = 'raw';
+    else format = filesForFormat(photo, 'jpg')[0]?.path === selectedPath ? 'jpg' : 'all';
+  }
+  return matchesRating(photo, view) ? { ...view, format } : { ...view, format, stage: 'all', ratingFilter: 'all' };
 }
 
 /**
@@ -54,7 +71,7 @@ function publicPhoto(photo, formatScope = 'all') {
 /**
  * @typedef {{id: string, photo: (PhotoDTO & {capturedAt?: string|null})|null}} RatingPhotoPatch
  * @typedef {{path: string, view: ReturnType<typeof mergedView>, patches: RatingPhotoPatch[],
- *   starCounts: ReturnType<typeof ratingCounts>, canUndoRating: boolean}} RatingDelta
+ *   starCounts: ReturnType<typeof buildRatingIndex>['counts']['all'], canUndoRating: boolean}} RatingDelta
  */
 
 async function mapBounded(items, mapper, onBatch) {
@@ -102,6 +119,7 @@ class PhotoService {
   #openVersion = 0;
   #queues = new Map();
   #histories = new Map();
+  #batchScopes = new Map();
   #previewVerifications = new WeakMap();
   #ratingHistories = new Map();
 
@@ -166,7 +184,8 @@ class PhotoService {
       if (!earlier.length) return { ...await this.#ratingDelta(session, []), changedRatingIds: [] };
       const changedRatingIds = this.#applySavedRatings(session, ratings, records);
       const history = this.#ratingHistories.get(session.path) ?? [];
-      history.push(earlier);
+      const updated = new Map(records.map(({ key, record }) => [key, record.identity]));
+      history.push(earlier.map((entry) => ({ ...entry, identity: updated.get(entry.key) })));
       this.#ratingHistories.set(session.path, history);
       return { ...await this.#ratingDelta(session, changedRatingIds), changedRatingIds };
     });
@@ -199,18 +218,20 @@ class PhotoService {
   }
 
   #applySavedRatings(session, ratings, records) {
-    const keys = new Set(records.map(({ key }) => key));
-    const ids = [];
-    for (const photo of session.photos.values()) {
-      if (!memberRatingKeys(photo).some((key) => keys.has(key))) continue;
-      Object.assign(photo, restoreRating(photo, ratings));
-      ids.push(photo.id);
+    const index = session.ratingIndex;
+    const ids = new Set(records.map(({ key }) => index.byMember.get(key)).filter(Boolean));
+    for (const id of ids) {
+      const photo = session.photos.get(id);
+      applyIndexedRating(index, photo, restoreRating(photo, ratings));
     }
-    return ids;
+    return [...ids];
   }
 
-  #ratingState(session, formatPhotos) {
-    return { starCounts: ratingCounts(formatPhotos), canUndoRating: Boolean(this.#ratingHistories.get(session.path)?.length) };
+  #viewCounts(session, view) {
+    const { all, raw, jpg } = session.ratingIndex.counts;
+    return { ...this.#counts(session), starCounts: { ...session.ratingIndex.counts[view.format] },
+      canUndoRating: Boolean(this.#ratingHistories.get(session.path)?.length),
+      formatCounts: { all: all.all, raw: raw.all, jpg: jpg.all }, unfilteredStarMatches: ratingMatchCount(all, view) };
   }
 
   /** @returns {Promise<RatingDelta>} */
@@ -220,22 +241,16 @@ class PhotoService {
     const affected = ids.map((id) => session.photos.get(id)).filter(matchesFormat);
     const visible = await this.#projectPhotos(affected, view, normalizePreferences(this.#store.current.preferences));
     const byId = new Map(visible.map((photo) => [photo.id, photo]));
-    const formatPhotos = view.format === 'all' ? session.photos.values() : [...session.photos.values()].filter(matchesFormat);
     return { path: session.path, view: { ...view }, patches: ids.map((id) => ({ id, photo: byId.get(id) ?? null })),
-      ...this.#ratingState(session, formatPhotos) };
+      ...this.#viewCounts(session, view) };
   }
 
   async #viewSnapshot(session, view = session.view, selectedPath, onCaptureProgress) {
-    const allPhotos = [...session.photos.values()];
-    const rawPhotos = allPhotos.filter((photo) => filesForFormat(photo, 'raw').length);
-    const jpgPhotos = allPhotos.filter((photo) => filesForFormat(photo, 'jpg').length);
-    const byFormat = { all: allPhotos, raw: rawPhotos, jpg: jpgPhotos };
     const format = effectiveFormat(view);
-    const photos = await this.#projectPhotos(byFormat[format], { ...view, format }, normalizePreferences(this.#store.current.preferences), selectedPath, onCaptureProgress);
-    return { path: session.path, photos, view: { ...view }, ...this.#ratingState(session, byFormat[view.format]),
-      formatCounts: { all: allPhotos.length, raw: rawPhotos.length, jpg: jpgPhotos.length },
-      resume: this.#sourceHistory.get(session.path, view).resume,
-      ...this.#counts(session) };
+    const formatPhotos = [...session.photos.values()].filter((photo) => format === 'all' || filesForFormat(photo, format).length);
+    const photos = await this.#projectPhotos(formatPhotos, { ...view, format }, normalizePreferences(this.#store.current.preferences), selectedPath, onCaptureProgress);
+    return { path: session.path, photos, view: { ...view }, ...this.#viewCounts(session, view),
+      resume: this.#sourceHistory.get(session.path, view).resume };
   }
 
   async #projectPhotos(formatPhotos, view, preferences, selectedPath, onCaptureProgress) {
@@ -450,9 +465,8 @@ class PhotoService {
       ...source.favoriteCopies.map((item) => item.originalPath), ...(source.groupCopies ?? []).map((item) => item.originalPath),
       ...restoredPaths].map(pathKey));
     const photos = assets.map(({ file, companions }) => this.#newPhoto(folder, file, undefined, companions));
-    const eager = previous ? photos : photos.filter((photo) => recordedPaths.has(pathKey(photo.path)) ||
-      memberRatingKeys(photo).some((key) => savedRatings.has(key)));
-    await this.#verifyScannedPhotos(eager, previous?.photos.values() ?? [], savedRatings);
+    const eager = previous ? photos : photos.filter((photo) => recordedPaths.has(pathKey(photo.path)) || hasRatingRecords(photo, savedRatings));
+    await this.#verifyScannedPhotos(eager, previous?.photos.values() ?? [], savedRatings, folder);
     const byName = new Map(photos.map((photo) => [path.relative(folder, photo.path), photo]));
     warnings.push(...await this.#migrateFavorites(folder, byName));
     const current = this.#library.source(folder);
@@ -460,7 +474,7 @@ class PhotoService {
 
     const saved = this.#sourceHistory.get(folder);
     const view = previous?.view ?? mergedView(defaultView, saved.view);
-    const session = { path: folder, photos: new Map(photos.map((photo) => [photo.id, photo])), scanScope: scanScope(options),
+    const session = { path: folder, photos: new Map(photos.map((photo) => [photo.id, photo])), ratingIndex: buildRatingIndex(photos), scanScope: scanScope(options),
       view: validView(view) ? view : { ...defaultView }, managedView };
     const snapshot = await this.#scannedSnapshot(session, current.groups, preferences, warnings, selectedPath);
     if (!previous && !managedView) await this.#warmStart(session, snapshot, selectedPath);
@@ -474,27 +488,48 @@ class PhotoService {
     const options = this.#scanOptions(preferences, source.groups);
     if (!options.watchFolder || previous.managedView || previous.scanScope !== scanScope(options) ||
         source.pendingMoves.length || source.favorites.length) return null;
-    const changed = await scanLeafAssets(folder, options, changes, previous.photos.values(), compareNames).catch(() => null);
-    if (!changed) return null;
+    const changed = await scanLeafAssets(folder, { ...options, maxChanges: changeLimit }, changes, previous.photos.values(), compareNames)
+      .catch(() => null);
+    if (!changed || changed.affected.length + changed.assets.length > 2 * changeLimit) return null;
 
     const photos = changed.assets.map(({ file, companions }) => this.#newPhoto(folder, file, undefined, companions));
     const savedRatings = await this.#ratings.read(folder);
+    if (photos.some((photo) => hasLegacyRating(photo, savedRatings))) return null;
     await this.#verifyScannedPhotos(photos, changed.affected, savedRatings);
     await this.#loadScannedMarkers(folder, photos, source);
     const affected = new Set(changed.affected.map((photo) => photo.id));
-    const all = [...previous.photos.values()].filter((photo) => !affected.has(photo.id)).concat(photos);
-    all.sort((first, second) => compareNames(path.relative(folder, first.path), path.relative(folder, second.path)));
-    const session = { ...previous, photos: new Map(all.map((photo) => [photo.id, photo])) };
-    const snapshot = await this.#scannedSnapshot(session, source.groups, preferences, []);
+    const unplaced = new Map(photos.map((photo) => [photo.path, photo]));
+    const all = [];
+    for (const before of previous.photos.values()) {
+      if (!affected.has(before.id)) {
+        all.push(before);
+      } else if (unplaced.has(before.path)) {
+        all.push(unplaced.get(before.path));
+        unplaced.delete(before.path);
+      }
+    }
+    if (unplaced.size) {
+      all.push(...unplaced.values());
+      all.sort((first, second) => compareNames(path.relative(folder, first.path), path.relative(folder, second.path)));
+    }
+    const ratingIndex = replaceIndexedPhotos(previous.ratingIndex, changed.affected, photos);
+    const session = { ...previous, photos: new Map(all.map((photo) => [photo.id, photo])), ratingIndex };
+    const view = session.view;
+    const format = effectiveFormat(view);
+    const candidates = photos.filter((photo) => format === 'all' || filesForFormat(photo, format).length);
+    const visible = await this.#projectPhotos(candidates, { ...view, format }, preferences);
+    const patches = new Map([...affected].map((id) => [id, null]));
+    for (const photo of visible) patches.set(photo.id, photo);
+    const snapshot = { path: folder, view: { ...view }, patches: [...patches].map(([id, photo]) => ({ id, photo })),
+      ...this.#viewCounts(session, view) };
     return { snapshot, session };
   }
 
-  async #verifyScannedPhotos(photos, previous, savedRatings) {
-    const previousByPath = new Map([...previous].map((photo) => [pathKey(photo.path), photo]));
+  async #verifyScannedPhotos(photos, previous, savedRatings, migrationFolder) {
+    const previousByPath = new Map([...previous].map((photo) => [photo.path, photo]));
     await mapBounded(photos, async (photo) => {
       await verifyAsset(photo).catch(() => {});
-      Object.assign(photo, restoreRating(photo, savedRatings));
-      const earlier = previousByPath.get(pathKey(photo.path));
+      const earlier = previousByPath.get(photo.path);
       if (earlier && sameAsset(photo, earlier)) {
         photo.id = earlier.id;
         photo.lineageId = earlier.lineageId;
@@ -502,6 +537,11 @@ class PhotoService {
         for (const [index, part] of assetFiles(photo).entries()) part.capturedAt = oldParts[index].capturedAt;
       }
     });
+    if (migrationFolder && [...savedRatings.keys()].some((key) => !key.startsWith('\0'))) {
+      const migrated = migrateLegacyRatings(photos, savedRatings);
+      if (migrated.length) await this.#ratings.update(migrationFolder, migrated);
+    }
+    for (const photo of photos) Object.assign(photo, restoreRating(photo, savedRatings));
   }
 
   async #loadScannedMarkers(folder, photos, current) {
@@ -537,6 +577,7 @@ class PhotoService {
   }
 
   async #scannedSnapshot(session, groups, preferences, warnings, selectedPath) {
+    session.view = viewForDrop(session, selectedPath);
     return { ...await this.#viewSnapshot(session, session.view, selectedPath), groups: structuredClone(groups),
       shortcuts: { ...this.#store.current.shortcuts }, preferences, managedView: session.managedView, warnings,
       undo: this.#undoState(session.path) };
@@ -713,6 +754,7 @@ class PhotoService {
       throw new Error('请选择本组中至少一张要保留的照片。');
     }
     const folder = this.#currentSession().path;
+    const undoContext = this.#resolveBatchScope(folder, context);
     const photos = ids.map((id) => this.#findPhoto(id));
     const selected = new Set(keepIds);
     const targets = photos.filter((photo) => action === 'favorite' ? selected.has(photo.id) : !selected.has(photo.id));
@@ -728,7 +770,7 @@ class PhotoService {
         try {
           if (action === 'move') {
             const result = await this.#movePhoto(photo);
-            items.push({ record: result.record, photoId: photo.id });
+            items.push({ record: result.record, photoId: photo.id, photoPath: photo.path });
             moved.push(photo.id);
             if (result.warning) warnings.push(result.warning);
           } else {
@@ -745,15 +787,29 @@ class PhotoService {
         done += 1;
         onProgress({ done, total: targets.length });
       }
-      return { value: { moved, favorited, failed, warnings }, action: items.length ? { kind: action === 'move' ? 'batch' : 'batchFavorite', items, context } : null };
+      return { value: { moved, favorited, failed, warnings }, action: items.length ? { kind: action === 'move' ? 'batch' : 'batchFavorite', items, context: undoContext } : null };
     });
+  }
+
+  #resolveBatchScope(folder, context) {
+    const { scopeId, scopeKeys } = context?.batch ?? {};
+    if (!scopeId) return context;
+    const latest = this.#batchScopes.get(folder);
+    const earlier = latest?.scopeId === scopeId ? latest : this.#history(folder)
+      .findLast((slot) => slot.action?.context?.batch?.scopeId === scopeId)?.action.context.batch;
+    const sharedKeys = earlier?.scopeKeys ?? scopeKeys;
+    if (!Array.isArray(sharedKeys)) throw new Error('无法恢复本组照片范围。');
+    this.#batchScopes.set(folder, { scopeId, scopeKeys: sharedKeys });
+    // IPC clones each request. History slots share the same immutable scope after the first request.
+    return { ...context, batch: { ...context.batch, scopeKeys: sharedKeys } };
   }
 
   async recordDraft(context) {
     const session = this.#currentSession();
     const photo = session.photos.get(context?.photoId) ?? [...session.photos.values()].find((item) => item.path === context?.photoKey);
     const label = photo ? `修改 ${photo.name} 的勾选` : '修改多图精选勾选';
-    return this.#operate(session.path, label, async () => ({ value: {}, action: { kind: 'draft', context } }));
+    const undoContext = this.#resolveBatchScope(session.path, context);
+    return this.#operate(session.path, label, async () => ({ value: {}, action: { kind: 'draft', context: undoContext } }));
   }
 
   async undo() {
@@ -943,9 +999,13 @@ class PhotoService {
       if (existing) photo.lineageId = existing.record.lineageId ?? existing.record.id;
     }
     const result = await this.#library.moveToRecent(photo.folder, photo, previous);
-    if (this.#session?.path === photo.folder) {
-      for (const current of this.#session.photos.values()) {
-        if (pathKey(current.path) === pathKey(photo.path)) this.#session.photos.delete(current.id);
+    const session = this.#session;
+    if (session?.path === photo.folder) {
+      const id = session.ratingIndex.byMember.get(ratingKey(photo.folder, photo.path));
+      const current = session.photos.get(id);
+      if (current) {
+        removeIndexedPhoto(session.ratingIndex, current);
+        session.photos.delete(id);
       }
     }
     return result;
@@ -959,6 +1019,7 @@ class PhotoService {
         const moved = await this.#library.restore(folder, record);
         const photo = this.#newPhoto(folder, moved.path, photoId, moved.members?.slice(1).map((part) => part.to));
         await verifyAsset(photo);
+        await this.#transferRestoredRatings(folder, restoredMemberRatings(photo, record, moved, savedRatings), savedRatings);
         Object.assign(photo, restoreRating(photo, savedRatings));
         photo.lineageId = record.lineageId ?? record.id;
         photo.favorite = Boolean(await this.#library.favoriteFor(folder, photo));
@@ -967,7 +1028,13 @@ class PhotoService {
           if (pathKey(copy.originalPath) === pathKey(photo.path) && copy.outputRoot === groups.outputRoot && copy.name === groups.bindings[copy.shortcut] &&
               identityAt(photo.identity, copy.originalFingerprint)) photo.grouped.add(copy.shortcut);
         }
-        if (this.#session?.path === folder) this.#session.photos.set(photo.id, photo);
+        const session = this.#session;
+        if (session?.path === folder) {
+          const previous = session.photos.get(photo.id);
+          if (previous) removeIndexedPhoto(session.ratingIndex, previous);
+          session.photos.set(photo.id, photo);
+          addIndexedPhoto(session.ratingIndex, photo);
+        }
         this.#updateRestoredReferences(folder, record.originalFingerprint, photo, moved.fingerprint);
         const dto = publicPhoto(photo);
         result.restored.push({ id: record.id, name: dto.name, photo: dto, warning: moved.warning });
@@ -978,6 +1045,27 @@ class PhotoService {
       }
     }
     return result;
+  }
+
+  async #transferRestoredRatings(folder, restored, saved) {
+    if (!restored.length) return;
+    const updates = [];
+    for (const { beforeKey, beforeIdentity, key, identity, state } of restored) {
+      if (!state) continue;
+      if (beforeKey !== key && sameIdentity(saved.get(beforeKey)?.identity, beforeIdentity)) updates.push({ key: beforeKey, record: undefined });
+      updates.push({ key, record: { identity, state } });
+    }
+    if (updates.length) await this.#ratings.update(folder, updates);
+    const byKey = new Map(restored.map((move) => [move.beforeKey, move]));
+    for (const action of this.#ratingHistories.get(folder) ?? []) for (const entry of action) {
+      const move = byKey.get(entry.key);
+      if (!move || !sameIdentity(entry.identity, move.beforeIdentity)) continue;
+      const earlier = entry.record;
+      if (sameIdentity(earlier?.identity, move.beforeIdentity)) entry.record = { ...earlier, identity: move.identity };
+      else if (move.key !== entry.key) entry.record = undefined;
+      entry.key = move.key;
+      entry.identity = move.identity;
+    }
   }
 
   #updateRestoredReferences(folder, previous, photo, actual) {
@@ -1005,6 +1093,11 @@ class PhotoService {
       const active = new Map(this.#library.source(folder).recent.map((record) => [record.id, record]));
       const recovered = await this.#restoreItems(folder, action.items.map((item) => ({ ...item, record: active.get(item.record.id) ?? item.record })));
       result.restored = recovered.restored.map(({ photo }) => photo);
+      if (action.kind === 'batch') {
+        const earlierPaths = new Map(action.items.map(({ record, photoPath }) => [record.id, photoPath ?? record.originalPath]));
+        result.restoredKeys = Object.fromEntries(recovered.restored.filter(({ id, photo }) => earlierPaths.get(id) !== photo.path)
+          .map(({ id, photo }) => [earlierPaths.get(id), photo.path]));
+      }
       result.failed = recovered.failed;
       return recovered.remaining;
     }

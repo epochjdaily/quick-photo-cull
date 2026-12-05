@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_GROUP_ORDER } from '../shared/shortcuts.js'
-import { compareViewPhotos } from '../shared/workspace-view.js'
+import { compareViewPhotos, sameWorkspaceView } from '../shared/workspace-view.js'
 import { useManagedViews } from './use-managed-views.js'
 import { projectWorkspaceView, useStarCulling } from './use-star-culling.js'
 import { useStaging } from './use-staging.js'
 import { describeFailures, errorMessage } from './workspace-messages.js'
 import {
-  batchContext, cachePosition, candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, mergePhotos, photoKey,
-  persistentPosition, pinCurrentReference, positionBatch, promoteReference, reopenPosition, replacePhotos, resumePosition, stepBatchGroup,
+  applyPhotoPatches, batchContext, batchDraftContext, cachePosition, candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, mergePhotos, photoKey,
+  persistentPosition, pinCurrentReference, positionBatch, promoteReference, reopenPosition, replacePhotos, restoreBatchDrafts, resumePosition, stepBatchGroup,
 } from './workspace-position.js'
 import {
   DEFAULT_PREFERENCES, DEFAULT_VIEW, workspacePositionKey,
@@ -44,6 +44,8 @@ export function useWorkspace(api, defaults) {
   const view = useRef(workspace)
   const activePath = useRef(null)
   const positions = useRef(new Map())
+  const batchScopes = useRef(new WeakMap())
+  const submittedBatchScopes = useRef(new Map())
   const openLock = useRef(false)
   const refreshLock = useRef(false)
   const queuedRefresh = useRef(null)
@@ -315,9 +317,10 @@ export function useWorkspace(api, defaults) {
 
       const openedView = { ...DEFAULT_VIEW, ...opened.view }
       const livePosition = positions.current.get(workspacePositionKey(openedPath, openedView))
-      const position = livePosition ? reopenPosition(openedPhotos, livePosition, forceMode) : resumePosition(openedPhotos, opened.resume, forceMode)
       const selected = opened.selectedPath ? openedPhotos.findIndex((photo) => photo.path === opened.selectedPath ||
         photo.companions?.some((file) => file.path === opened.selectedPath)) : -1
+      const openedMode = selected >= 0 ? 'pair' : forceMode
+      const position = livePosition ? reopenPosition(openedPhotos, livePosition, openedMode) : resumePosition(openedPhotos, opened.resume, openedMode)
       if (selected >= 0) position.index = selected
       activePath.current = openedPath
       viewRequest.current++
@@ -386,16 +389,21 @@ export function useWorkspace(api, defaults) {
     setRefreshing(true)
     try {
       const refreshed = await api.refreshFolder(automatic ? { watched: true } : undefined)
-      if (!refreshed?.photos || activePath.current !== source) return false
-      if (projection === viewRequest.current) {
-        const previousView = viewOptionsCurrent.current
+      const scoped = Array.isArray(refreshed?.patches)
+      if ((!Array.isArray(refreshed?.photos) && !scoped) || refreshed.path !== source || activePath.current !== source) return false
+      const previousView = viewOptionsCurrent.current
+      if (projection === viewRequest.current && (!scoped || sameWorkspaceView(refreshed.view, previousView))) {
         const nextView = { ...previousView, ...refreshed.view }
-        setWorkspace((state) => projectWorkspaceView(state, refreshed.photos, previousView, nextView, positions.current))
-        if (refreshed.view) showView(refreshed.view)
+        setWorkspace((state) => {
+          if (state.path !== source) return state
+          const photos = scoped ? applyPhotoPatches(state.photos, refreshed.patches, nextView) : refreshed.photos
+          return projectWorkspaceView(state, photos, previousView, nextView, positions.current)
+        })
+        if (!scoped && refreshed.view) showView(refreshed.view)
+        showRatingState(refreshed)
       } else void changeView({}, true)
       if (refreshed.staging && stageToken === stageRequest.current) showStage(refreshed.staging)
       showCounts(refreshed)
-      showRatingState(refreshed)
       if (!automatic) notify('目录已刷新。', 'success')
       if (refreshed.warnings?.length) notify(refreshed.warnings.join('；'), 'error')
       return true
@@ -417,7 +425,7 @@ export function useWorkspace(api, defaults) {
       window.clearTimeout(timer)
       timer = window.setTimeout(() => {
         if (path !== activePath.current) return
-        if (openLock.current || refreshLock.current || workLock.current || undoLock.current || pendingCopies.current.size) schedule()
+        if (openLock.current || refreshLock.current || workLock.current || undoLock.current || pendingView.current || pendingCopies.current.size) schedule()
         else void refreshCurrent.current(true)
       }, 300)
     }
@@ -508,6 +516,16 @@ export function useWorkspace(api, defaults) {
     setWorkspace((state) => ({ ...state, batch: { ...state.batch, focusKey: photoKey(photo) } }))
   }
 
+  function describeBatchUndo() {
+    const keys = batch.scopeKeys
+    if (!keys) return batchContext(workspace, batchPhotos)
+    const scopeId = batchScopes.current.get(keys) ?? crypto.randomUUID()
+    batchScopes.current.set(keys, scopeId)
+    const registered = submittedBatchScopes.current.get(path) === scopeId
+    submittedBatchScopes.current.set(path, scopeId)
+    return batchContext(workspace, batchPhotos, { scopeId, ...(!registered && { scopeKeys: keys }) })
+  }
+
   function changeDraft(id, value) {
     if (!api || !path || deleting || openLock.current || refreshLock.current || pendingView.current) return
     const photo = batchPhotos.find((item) => item.id === id)
@@ -517,12 +535,13 @@ export function useWorkspace(api, defaults) {
     const previousDraft = batch.drafts[key]
     if (value === 'remove' && previousDraft === 'remove') return
     const next = previousDraft === value ? null : value
-    const context = { type: 'draft', batch: batchContext(workspace), photoKey: key, previous: previousDraft ?? null }
+    const context = { type: 'draft', batch: describeBatchUndo(), photoId: id, photoKey: key, previous: previousDraft ?? null }
     indicateUndo(value === 'keep' ? '保留勾选' : '待移走标记', photo)
     setWorkspace((state) => ({
       ...state, batch: { ...state.batch, focusKey: key, drafts: { ...state.batch.drafts, [key]: next } },
     }))
     api.recordDraft(context).catch((error) => {
+      if (submittedBatchScopes.current.get(path) === context.batch.scopeId) submittedBatchScopes.current.delete(path)
       setWorkspace((state) => state.path !== path || state.batch.drafts[key] !== next ? state : ({
         ...state, batch: { ...state.batch, drafts: { ...state.batch.drafts, [key]: previousDraft ?? null } },
       }))
@@ -699,7 +718,7 @@ export function useWorkspace(api, defaults) {
     }
     const groupNames = new Map(batchPhotos.map((photo) => [photo.id, photo.name]))
     const keep = new Set(keepIds)
-    const context = { type: 'batch', batch: batchContext(workspace) }
+    const context = action === 'move' ? { type: 'batch', batch: describeBatchUndo(), drafts: batchDraftContext(batch, batchPhotos) } : null
     const nextPhoto = batch.scopeKeys ? nextScope?.photos[0] : photos[batchEnd + 1]
 
     await exclusive(action === 'move' ? '处理本组' : '收藏所选', async () => {
@@ -743,6 +762,9 @@ export function useWorkspace(api, defaults) {
         if (failed.length) notify('以下照片处理失败：' + describeFailures(failed), 'error')
         if (warnings.length) notify(warnings.join('；'), 'error')
         refreshProjection()
+      } catch (error) {
+        if (submittedBatchScopes.current.get(path) === context?.batch.scopeId) submittedBatchScopes.current.delete(path)
+        throw error
       } finally {
         setProgress(null)
       }
@@ -765,15 +787,23 @@ export function useWorkspace(api, defaults) {
       showCounts(result)
       const { context, kind } = result
       const changes = { restored: result.restored ?? [], removed: result.removed ?? [], favorites: result.favorites ?? [] }
+      let batchUndo = context?.batch
+      if (batchUndo?.scopeKeys) {
+        const scope = view.current.batch.scopeKeys
+        if (scope && batchScopes.current.get(scope) === batchUndo.scopeId) batchUndo = { ...batchUndo, scopeKeys: scope }
+        else batchScopes.current.set(batchUndo.scopeKeys, batchUndo.scopeId)
+      }
       setWorkspace((state) => {
         if (state.path !== path) return state
         const next = mergePhotos(state, changes, kind === 'delete' || kind === 'move' ? changes.restored[0] : undefined)
-        if (kind === 'draft' && context?.batch) {
-          const positioned = positionBatch(next, context.batch)
+        if (kind === 'draft' && batchUndo) {
+          const positioned = positionBatch(next, batchUndo)
           return { ...next, batch: { ...positioned, drafts: { ...state.batch.drafts, [context.photoKey]: context.previous } } }
         }
-        if (context?.type === 'batch' && context.batch && changes.restored.length) {
-          return { ...next, mode: 'batch', batch: positionBatch(next, context.batch) }
+        if (context?.type === 'batch' && batchUndo && changes.restored.length) {
+          const positioned = positionBatch(next, batchUndo, result.restoredKeys)
+          const drafts = restoreBatchDrafts(state.batch.drafts, context.drafts ?? {}, result.restoredKeys)
+          return { ...next, mode: 'batch', batch: { ...positioned, drafts } }
         }
         return next
       })
@@ -859,6 +889,7 @@ export function useWorkspace(api, defaults) {
     canNavigatePrevious: candidateIndex(photos, index, -1, pinnedPhotoId) !== index,
     canNavigateNext: candidateIndex(photos, index, 1, pinnedPhotoId) !== index,
     opening, refreshing, deleting, working, captureSort, undo: displayedUndo, undoing, manager, canOperate, notices, dismissNotice, shortcuts,
+    isStarRatingBusy: () => workLock.current || undoLock.current,
     recentFolders, counts, progressIndex, refreshFolder, removeRecentFolder,
     hasBackFolder: history.length > 0, setMode, navigate, jumpTo,
     openSource: () => open(() => api.chooseFolder(), 'choose'),

@@ -527,8 +527,29 @@ test('desktop shares RAW and JPEG stars through three rounds, undo, restart, and
     await page.locator('.toolbar').getByRole('button', { name: '上一张', exact: true }).click();
     await currentPhoto(page).getByTitle('A.CR3').waitFor();
     await first(2).waitFor();
-    await workflow.getByRole('button', { name: /初筛通过/ }).click();
+    await application.evaluate((_electron, target) => {
+      const files = process.getBuiltinModule('node:fs/promises');
+      const original = files.lstat;
+      const gate = Promise.withResolvers();
+      globalThis.ratingKeyGate = { started: false, release() { files.lstat = original; gate.resolve(); } };
+      files.lstat = async (file, ...args) => {
+        if (file === target) {
+          globalThis.ratingKeyGate.started = true;
+          await gate.promise;
+        }
+        return original(file, ...args);
+      };
+    }, await fs.realpath(path.join(source, 'A.CR3')));
+    try {
+      await page.keyboard.press('1');
+      await waitFor(() => application.evaluate(() => globalThis.ratingKeyGate.started), 'The first star press was not in flight');
+      await page.keyboard.press('1');
+      await page.getByText('上一条评级还在处理，这次按键未执行。', { exact: true }).waitFor();
+    } finally {
+      await application.evaluate(() => globalThis.ratingKeyGate.release());
+    }
     await second(1).waitFor();
+    await first(1).waitFor();
     await currentPhoto(page).getByTitle('B0.CR3').waitFor();
 
     await all().click();
@@ -542,6 +563,10 @@ test('desktop shares RAW and JPEG stars through three rounds, undo, restart, and
     await page.keyboard.press('1');
     await verifyCurrent(page, 'C.jpg');
     await page.keyboard.press('1');
+    await first(0).waitFor();
+    const showAllFormats = page.getByRole('button', { name: '显示全部格式', exact: true });
+    await waitFor(() => showAllFormats.evaluate((button) => button.classList.contains('button--primary')),
+      'Showing all formats was not primary while RAW-only candidates remained');
     await second(3).click();
     await page.getByRole('button', { name: '多图精选', exact: true }).click();
 
@@ -550,7 +575,12 @@ test('desktop shares RAW and JPEG stars through three rounds, undo, restart, and
     await aCard.focus();
     await page.keyboard.press('Space');
     await grid.getByRole('button', { name: 'A.JPG，已勾选', exact: true }).waitFor();
-    await grid.getByRole('button', { name: 'B.JPEG', exact: true }).focus();
+    const batchView = page.getByRole('region', { name: '多图精选工作区' });
+    await batchView.getByRole('button', { name: '4 张', exact: true }).focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await batchView.getByRole('button', { name: '6 张', exact: true }).evaluate((button) => button === document.activeElement), true);
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await grid.getByRole('button', { name: 'B.JPEG', exact: true }).evaluate((button) => button === document.activeElement), true);
     await page.keyboard.press('Space');
     await grid.getByRole('button', { name: 'B.JPEG，已勾选', exact: true }).waitFor();
     const confirm = page.getByRole('button', { name: '确认本组', exact: true });
@@ -568,6 +598,8 @@ test('desktop shares RAW and JPEG stars through three rounds, undo, restart, and
     await verifyCurrent(page, 'B.JPEG');
     await workflow.getByRole('button', { name: '保留 2 星', exact: true }).click();
     await third(0).waitFor();
+    await showAllFormats.waitFor();
+    assert.equal(await showAllFormats.evaluate((button) => button.classList.contains('button--primary')), false);
     await all().click();
     await ratingFilter.selectOption('3');
     await verifyCurrent(page, 'A.JPG');
@@ -576,6 +608,19 @@ test('desktop shares RAW and JPEG stars through three rounds, undo, restart, and
     await page.locator('.workflow-undo').click();
     await verifyCurrent(page, 'A.JPG');
     assert.equal(await ratingFilter.inputValue(), '3');
+    await page.getByRole('button', { name: '多图精选', exact: true }).click();
+    await batchView.waitFor();
+    await dropPath(page, path.join(source, 'B0.CR3'));
+    await currentPhoto(page).getByTitle('B0.CR3').waitFor();
+    assert.equal(await ratingFilter.inputValue(), 'all');
+    assert.equal(await format.inputValue(), 'raw');
+    await format.selectOption('jpg');
+    await ratingFilter.selectOption('3');
+    await verifyCurrent(page, 'A.JPG');
+    await dropPath(page, source);
+    await verifyCurrent(page, 'A.JPG');
+    assert.equal(await ratingFilter.inputValue(), '3');
+    assert.equal(await format.inputValue(), 'jpg');
     await page.getByRole('button', { name: '返回文件管理', exact: true }).click();
     await verifyCurrent(page, 'A.JPG');
     await page.keyboard.press('ArrowRight');

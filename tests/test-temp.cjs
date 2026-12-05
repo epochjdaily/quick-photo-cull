@@ -25,4 +25,29 @@ async function createTestRoot(name) {
   return { root, cleanup };
 }
 
-module.exports = { createTestRoot };
+async function createTestDirectoryLink(t, target, link) {
+  const unsupported = ['EPERM', 'EACCES', 'ENOSYS'];
+  try {
+    await fs.symlink(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    if (!unsupported.includes(error.code)) throw error;
+    t.skip(`Directory-link creation is unavailable to this test runner (${error.code}).`);
+    return false;
+  }
+
+  const expected = await fs.realpath(target);
+  let actual;
+  try {
+    actual = await fs.realpath(link);
+  } catch (error) {
+    const blockedWindowsJunction = process.platform === 'win32' && process.env.GITHUB_ACTIONS !== 'true' &&
+      error.code === 'UNKNOWN' && error.errno === -4094 && (await fs.lstat(link)).isSymbolicLink();
+    if (!blockedWindowsJunction) throw error;
+    t.skip('This Windows test runner created a junction but cannot resolve it (UNKNOWN -4094).');
+    return false;
+  }
+  if (actual !== expected) throw new Error(`Directory link resolved to ${actual}; expected ${expected}.`);
+  return true;
+}
+
+module.exports = { createTestDirectoryLink, createTestRoot };

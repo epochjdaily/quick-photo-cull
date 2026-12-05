@@ -4,6 +4,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { pathKey } = require('../src/main/group-copy.cjs');
 const { fileIdentity } = require('../src/main/managed-files.cjs');
+const { ratingKey } = require('../src/main/photo-ratings.cjs');
 const { PhotoService } = require('../src/main/photo-service.cjs');
 const { RatingStore } = require('../src/main/rating-store.cjs');
 const { SettingsStore } = require('../src/main/settings-store.cjs');
@@ -200,7 +201,7 @@ test('source switches persist ratings, including resolving legacy paired conflic
   await service.ratePhotos(change);
   await service.setView({ ratingFilter: '2+' });
   await service.openFolder(second);
-  assert.equal((await documents(ratings))[0].ratings[pathKey('shot.NEF')].state.rating, 2);
+  assert.equal((await documents(ratings))[0].ratings[ratingKey(first, raw)].state.rating, 2);
 
   const restarted = new PhotoService({ dataDir: data });
   const restored = await restarted.openFolder(first);

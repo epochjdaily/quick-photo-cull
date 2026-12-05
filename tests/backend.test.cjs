@@ -10,7 +10,7 @@ const { DEFAULT_GROUP_ORDER } = require('../src/shared/shortcuts.cjs');
 const { fingerprint } = require('../src/main/managed-files.cjs');
 const { StagingStore } = require('../src/main/staging-store.cjs');
 const { watchPhotoFolder } = require('../src/main/folder-watch.cjs');
-const { createTestRoot } = require('./test-temp.cjs');
+const { createTestDirectoryLink, createTestRoot } = require('./test-temp.cjs');
 
 async function fixture(t, trashItem) {
   const { root, cleanup } = await createTestRoot('backend');
@@ -621,15 +621,7 @@ test('rejects substituting a group directory with a symlink to another folder', 
   await service.saveGroups({ outputRoot: outputs, bindings: { 1: '甲' } });
   const group = path.join(outputs, '甲');
   await fs.rmdir(group);
-  try {
-    await fs.symlink(source, group, process.platform === 'win32' ? 'junction' : 'dir');
-  } catch (error) {
-    if (!['EPERM', 'EACCES', 'ENOSYS'].includes(error.code)) throw error;
-    t.skip(`Directory-link creation is unavailable to this test runner (${error.code}).`);
-    return;
-  }
-
-  assert.equal(await fs.realpath(group), await fs.realpath(source));
+  if (!await createTestDirectoryLink(t, source, group)) return;
   await assert.rejects(service.copyToGroup({ id: photo.id, digit: 1 }), /实际文件夹/);
   assert.deepEqual(await fs.readdir(source), ['image.jpg']);
 });
@@ -814,6 +806,38 @@ test('batch snapshots record draft changes, preserve partial failures and undo o
   assert.equal(undone.kind, 'batch');
   assert.deepEqual(undone.context, context);
   assert.deepEqual(undone.restored.map(({ id }) => id), [a.id]);
+});
+
+test('batch draft history reuses a burst scope across requests and undo', async (t) => {
+  const { service, source } = await fixture(t);
+  await Promise.all(['A.jpg', 'B.jpg'].map((name) => fs.writeFile(path.join(source, name), name)));
+  const { photos } = await service.openFolder(source);
+  const scopeKeys = photos.map((photo) => photo.path);
+  const first = { type: 'draft', photoId: photos[0].id, batch: { scopeId: 'burst-a', scopeKeys } };
+  const second = { type: 'draft', photoId: photos[1].id, batch: { scopeId: 'burst-a' } };
+  await service.recordDraft(first);
+  await service.recordDraft(second);
+  const latest = await service.undo();
+  const previous = await service.undo();
+  assert.deepEqual(latest.context.batch.scopeKeys, scopeKeys);
+  assert.equal(latest.context.batch.scopeKeys, previous.context.batch.scopeKeys);
+});
+
+test('batch undo identifies a restored photo that needed a conflict suffix', async (t) => {
+  const { service, source } = await fixture(t);
+  const original = path.join(source, 'A.jpg');
+  await fs.writeFile(original, 'original');
+  await fs.writeFile(path.join(source, 'B.jpg'), 'keep');
+  const { photos: [moved, kept] } = await service.openFolder(source);
+  await service.commitBatch({ ids: [moved.id, kept.id], keepIds: [kept.id], action: 'move' });
+  await fs.writeFile(original, 'external replacement');
+
+  const undone = await service.undo();
+  const restored = undone.restored[0].path;
+  assert.notEqual(restored, original);
+  assert.equal(undone.restoredKeys[original], restored);
+  assert.equal(await fs.readFile(restored, 'utf8'), 'original');
+  assert.equal(await fs.readFile(original, 'utf8'), 'external replacement');
 });
 
 test('reconciles a persisted interrupted move after the source stopped existing', async (t) => {

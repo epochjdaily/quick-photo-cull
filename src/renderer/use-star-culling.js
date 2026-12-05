@@ -1,9 +1,9 @@
 import { useRef, useState } from 'react'
-import { compareViewPhotos, sameWorkspaceView } from '../shared/workspace-view.js'
+import { sameWorkspaceView } from '../shared/workspace-view.js'
 import { EMPTY_STAR_COUNTS, reviewChange, roundRating, workspacePositionKey } from './workflow.js'
 import {
-  batchContext, cachePosition, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, nextSortedPhoto, photoKey,
-  positionBatch, reopenPosition, replacePhotos,
+  applyPhotoPatches, batchContext, batchDraftContext, cachePosition, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, nextSortedPhoto, photoKey,
+  positionBatch, reopenPosition, replacePhotos, restoreBatchDrafts,
 } from './workspace-position.js'
 
 const EMPTY_FORMAT_COUNTS = { all: 0, raw: 0, jpg: 0 }
@@ -53,22 +53,6 @@ export function projectWorkspaceView(state, photos, previousView, nextView, posi
   return { ...updated, ...position, ...EMPTY_REFERENCE, selection: state.selection + 1 }
 }
 
-export function applyRatingPatches(photos, patches, sortView) {
-  if (!patches.length) return photos
-  const changed = new Map(patches.map(({ id, photo }) => [id, photo]))
-  const compare = (left, right) => compareViewPhotos(left, right, sortView)
-  const upserts = [...changed.values()].filter(Boolean).sort(compare)
-  const updated = []
-  let next = 0
-  for (const photo of photos) {
-    if (changed.has(photo.id)) continue
-    while (next < upserts.length && compare(upserts[next], photo) < 0) updated.push(upserts[next++])
-    updated.push(photo)
-  }
-  while (next < upserts.length) updated.push(upserts[next++])
-  return updated
-}
-
 function updateStarPosition(state, photos, { anchor, afterBatch, ratedBatch }) {
   if (state.photos === photos && !ratedBatch) return state
   const next = replacePhotos(state, photos)
@@ -86,7 +70,7 @@ function updateStarPosition(state, photos, { anchor, afterBatch, ratedBatch }) {
 }
 
 function projectedPhotos(state, projection) {
-  return projection.photos ?? applyRatingPatches(state.photos, projection.patches, projection.view)
+  return projection.photos ?? applyPhotoPatches(state.photos, projection.patches, projection.view)
 }
 
 function anchorVisible(state, projection, anchor) {
@@ -102,6 +86,7 @@ export function useStarCulling({
 }) {
   const [starCounts, setStarCounts] = useState(EMPTY_STAR_COUNTS)
   const [formatCounts, setFormatCounts] = useState(EMPTY_FORMAT_COUNTS)
+  const [unfilteredStarMatches, setUnfilteredStarMatches] = useState(0)
   const [canUndoRating, setCanUndoRating] = useState(false)
   const historyByFolder = useRef(new Map())
   const undoAvailable = useRef(false)
@@ -112,6 +97,7 @@ export function useStarCulling({
   function showRatingState(result, reset = false) {
     if (result?.starCounts || reset) setStarCounts({ ...EMPTY_STAR_COUNTS, ...result?.starCounts })
     if (result?.formatCounts || reset) setFormatCounts({ ...EMPTY_FORMAT_COUNTS, ...result?.formatCounts })
+    if (Number.isInteger(result?.unfilteredStarMatches) || reset) setUnfilteredStarMatches(result?.unfilteredStarMatches ?? 0)
     if (typeof result?.canUndoRating === 'boolean' || reset) {
       const available = Boolean(result?.canUndoRating)
       undoAvailable.current = available
@@ -133,9 +119,11 @@ export function useStarCulling({
     if (!canRate || viewOptionsCurrent.current.workspace !== 'stars') return false
     return runStarTask(label, async (source) => {
       const initial = view.current
+      const group = initial.mode === 'batch' ? getBatchPhotos(initial.photos, initial.batch) : null
       const context = {
         view: viewOptionsCurrent.current, mode: initial.mode, anchor: options.anchor,
-        batch: initial.mode === 'batch' ? batchContext(initial) : null,
+        batch: group ? batchContext(initial, group, { scopeKeys: initial.batch.scopeKeys }) : null,
+        drafts: group ? batchDraftContext(initial.batch, group) : null,
       }
       const result = await api.ratePhotos({ path: source, changes })
       if (result?.folderBusy) {
@@ -231,7 +219,10 @@ export function useStarCulling({
           photos.find((photo) => result.ratingUndoIds?.includes(photo.id))
         const updated = context && anchor ? replacePhotos({ ...state, ...EMPTY_REFERENCE }, photos, anchor) :
           projectWorkspaceView(state, photos, currentView, nextView, positions.current)
-        if (context?.mode === 'batch' && anchor) return { ...updated, mode: 'batch', batch: positionBatch(updated, context.batch) }
+        if (context?.mode === 'batch' && anchor) {
+          const batch = positionBatch(updated, context.batch)
+          return { ...updated, mode: 'batch', batch: { ...batch, drafts: restoreBatchDrafts(batch.drafts, context.drafts) } }
+        }
         return context && anchor ? { ...updated, mode: context.mode } : updated
       })
       if (result.ratingUndoIds?.length) notify('已撤销星级操作。', 'success')
@@ -240,7 +231,7 @@ export function useStarCulling({
 
   return {
     controls: {
-      starMode, starStage, starCounts, formatCounts, starBusy: busy, canRate, canUndoRating,
+      starMode, starStage, starCounts, formatCounts, unfilteredStarMatches, starBusy: busy, canRate, canUndoRating,
       starFilter: viewOptions.ratingFilter, rateCurrent, reviewCurrent, confirmStarBatch,
       setStarMode: (enabled) => changeView({ workspace: enabled ? 'stars' : 'files' }),
       setStarStage: (stage) => changeView({ stage, workspace: 'stars' }),

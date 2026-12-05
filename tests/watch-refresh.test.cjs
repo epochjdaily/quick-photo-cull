@@ -6,6 +6,7 @@ const { PhotoService } = require('../src/main/photo-service.cjs');
 const { changeLimit, mergeWatchChanges, watchedChange } = require('../src/main/folder-watch.cjs');
 const { scanLeafAssets } = require('../src/main/photo-assets.cjs');
 const { comparePhotoNames } = require('../src/shared/workspace-view.cjs');
+const { applyPhotoPatches } = require('../src/renderer/workspace-position.js');
 const { createTestRoot } = require('./test-temp.cjs');
 
 async function fixture(t) {
@@ -34,7 +35,7 @@ test('a watched leaf reparses only its directory and keeps unrelated identities 
   const opened = await service.openFolder(source);
   const original = opened.photos.find((photo) => photo.path === primary);
   const unaffected = opened.photos.filter((photo) => photo.path !== primary).map((photo) => photo.id).sort();
-  await service.setView({ workspace: 'stars', stage: 'all', sort: 'capturedAt' });
+  const initialView = await service.setView({ workspace: 'stars', stage: 'all', sort: 'capturedAt' });
   await service.ratePhotos({ path: source, changes: [{ id: original.id, rating: 2 }] });
 
   const readDirectories = [];
@@ -55,19 +56,25 @@ test('a watched leaf reparses only its directory and keeps unrelated identities 
   assert.deepEqual(readDirectories.splice(0), [first]);
   assert.deepEqual(probedFiles, []);
   assert.equal(added.view.sort, 'capturedAt');
-  const pair = added.photos.find((photo) => photo.path === primary);
+  assert.equal('photos' in added, false);
+  assert.equal(added.patches.length, 2);
+  const withPair = applyPhotoPatches(initialView.photos, added.patches, added.view);
+  const pair = withPair.find((photo) => photo.path === primary);
   assert.notEqual(pair.id, original.id);
   assert.equal(pair.rating, 2);
   assert.deepEqual(pair.memberFormats, ['JPG', 'CR3']);
-  assert.deepEqual(added.photos.filter((photo) => photo.path !== primary).map((photo) => photo.id).sort(), unaffected);
+  assert.deepEqual(withPair.filter((photo) => photo.path !== primary).map((photo) => photo.id).sort(), unaffected);
+  assert.deepEqual(withPair, (await service.setView({})).photos);
 
   const unchanged = await service.refreshFolder([path.relative(source, primary)]);
-  assert.equal(unchanged.photos.find((photo) => photo.path === primary).id, pair.id);
+  const identical = applyPhotoPatches(withPair, unchanged.patches, unchanged.view);
+  assert.equal(identical.find((photo) => photo.path === primary).id, pair.id);
   assert.deepEqual(readDirectories.splice(0), [first]);
 
   await fs.writeFile(primary, 'different bytes');
   const replaced = await service.refreshFolder([path.relative(source, primary)]);
-  const newPair = replaced.photos.find((photo) => photo.path === primary);
+  const withReplacement = applyPhotoPatches(identical, replaced.patches, replaced.view);
+  const newPair = withReplacement.find((photo) => photo.path === primary);
   assert.notEqual(newPair.id, pair.id);
   assert.equal(newPair.rating, 0);
   await assert.rejects(service.getExternalPhotoPath(pair.id));
@@ -112,17 +119,40 @@ test('a rename reported only by the old name discovers the new photo and rebuild
   const refreshed = await service.refreshFolder(changes);
   assert.deepEqual(directories, [first]);
   assert.deepEqual(probedFiles, []);
-  assert.equal(refreshed.photos.some((photo) => photo.path === oldFile), false);
-  assert.equal(refreshed.photos.some((photo) => photo.path === raw), false);
-  const renamed = refreshed.photos.find((photo) => photo.path === newFile);
+  assert.equal('photos' in refreshed, false);
+  const photos = applyPhotoPatches(opened.photos, refreshed.patches, refreshed.view);
+  assert.equal(photos.some((photo) => photo.path === oldFile), false);
+  assert.equal(photos.some((photo) => photo.path === raw), false);
+  const renamed = photos.find((photo) => photo.path === newFile);
   assert(renamed);
   assert.deepEqual(renamed.companions.map(({ path: file }) => file), [raw]);
   assert.equal(renamed.rating, 0);
   assert.notEqual(renamed.id, original.id);
   for (const file of [peer, otherFolder]) {
-    assert.equal(refreshed.photos.find((photo) => photo.path === file).id, opened.photos.find((photo) => photo.path === file).id);
+    assert.equal(photos.find((photo) => photo.path === file).id, opened.photos.find((photo) => photo.path === file).id);
   }
   await assert.rejects(service.getExternalPhotoPath(original.id));
+});
+
+test('scoped watcher patches enter the active format queue and match an authoritative sorted projection', async (t) => {
+  const { service, source, first, second } = await fixture(t);
+  const jpg = path.join(first, 'paired.JPG');
+  const raw = path.join(first, 'paired.NEF');
+  const peer = path.join(second, 'larger.NEF');
+  await Promise.all([fs.writeFile(jpg, 'camera jpg'), fs.writeFile(peer, 'larger raw data')]);
+  await service.openFolder(source);
+  const current = await service.setView({ workspace: 'stars', stage: 'first', format: 'raw', sort: 'size', direction: 'desc' });
+  assert.deepEqual(current.photos.map(({ path: file }) => file), [peer]);
+
+  await fs.writeFile(raw, 'small raw');
+  const refreshed = await service.refreshFolder([path.relative(source, raw)]);
+  const merged = applyPhotoPatches(current.photos, refreshed.patches, refreshed.view);
+  assert.deepEqual(merged.map(({ path: file }) => file), [peer, jpg]);
+  assert.equal(merged[1].previewFormat, 'NEF');
+  assert.match(merged[1].previewUrl, /~raw$/u);
+  assert.deepEqual(refreshed.formatCounts, { all: 2, raw: 2, jpg: 1 });
+  assert.equal(refreshed.starCounts.first, 2);
+  assert.deepEqual(merged, (await service.setView({})).photos);
 });
 
 test('an old-name-only rename over an existing photo does not inherit its rating', async (t) => {
@@ -143,6 +173,43 @@ test('an old-name-only rename over an existing photo does not inherit its rating
   assert.notEqual(replacement.id, earlier.id);
   assert.equal(replacement.rating, 0);
   await assert.rejects(service.getExternalPhotoPath(earlier.id));
+});
+
+test('an unrelated new photo does not disguise an old-name-only overwrite of an existing photo', async (t) => {
+  const { service, source, first, second } = await fixture(t);
+  const oldFile = path.join(first, 'original.JPG');
+  const existing = path.join(first, 'existing.JPG');
+  const unrelated = path.join(first, 'unrelated.JPG');
+  await Promise.all([fs.writeFile(oldFile, 'replacement bytes'), fs.writeFile(existing, 'original existing bytes')]);
+  const opened = await service.openFolder(source);
+  const rated = opened.photos.find((photo) => photo.path === existing);
+  await service.setView({ workspace: 'stars', stage: 'all' });
+  await service.ratePhotos({ changes: [{ id: rated.id, rating: 3 }] });
+  const directories = t.mock.method(fs, 'readdir');
+
+  await fs.rename(oldFile, existing);
+  await fs.writeFile(unrelated, 'new unrelated file');
+  const refreshed = await service.refreshFolder([path.relative(source, oldFile), path.relative(source, unrelated)]);
+  assert(directories.mock.calls.some(({ arguments: args }) => args[0] === second));
+  assert.deepEqual(refreshed.photos.map(({ path: file }) => file), [existing, unrelated]);
+  assert.equal(refreshed.photos[0].rating, 0);
+  assert.notEqual(refreshed.photos[0].id, rated.id);
+  await assert.rejects(service.getExternalPhotoPath(rated.id));
+});
+
+test('a proven local rename does not hide a second move out of the watched leaf', async (t) => {
+  const { service, source, first, second } = await fixture(t);
+  const before = path.join(first, 'before.JPG');
+  const after = path.join(first, 'after.JPG');
+  const oldFile = path.join(first, 'also.JPG');
+  const newFile = path.join(second, 'other.JPG');
+  await Promise.all([fs.writeFile(before, 'this stays in the directory'), fs.writeFile(oldFile, 'this moves to a sibling directory')]);
+  await service.openFolder(source);
+  await Promise.all([fs.rename(before, after), fs.rename(oldFile, newFile)]);
+
+  const refreshed = await service.refreshFolder([path.relative(source, before), path.relative(source, oldFile)]);
+  assert.equal('patches' in refreshed, false);
+  assert.deepEqual(refreshed.photos.map(({ path: file }) => file), [after, newFile]);
 });
 
 test('a recursive move reported only by the old name refreshes fully when there is no local destination', async (t) => {

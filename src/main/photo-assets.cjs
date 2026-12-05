@@ -127,7 +127,24 @@ async function scanAssets(root, { includeSubdirectories = false, maxDepth = 5, p
   return found.sort((left, right) => compare(path.relative(root, left.file), path.relative(root, right.file)));
 }
 
-async function scanLeafAssets(root, { includeSubdirectories, maxDepth = 5, pairRawWithJpg, exclude }, names, previous, compare) {
+async function allRenamesStayLocal(removed, added, priorMembers) {
+  if (!removed.length) return true;
+  if (removed.length > added.length) return false;
+  const identities = removed.map((file) => priorMembers.get(file).identity);
+  if (identities.some((info) => !info || info.ino === 0n || info.nlink !== 1n)) return false;
+  const arrivals = await Promise.all(added.map((file) => probe(file)));
+  const matched = new Set();
+  for (const before of identities) {
+    const identity = fileIdentity(before);
+    const matches = arrivals.filter((after) => after?.nlink === 1n && identityAt(after, identity));
+    if (matches.length !== 1 || matched.has(matches[0])) return false;
+    matched.add(matches[0]);
+  }
+  return true;
+}
+
+async function scanLeafAssets(root, { includeSubdirectories, maxDepth = 5, pairRawWithJpg, exclude, maxChanges = Infinity },
+  names, previous, compare) {
   if (!Array.isArray(names) || !names.length) return null;
   const files = names.map((name) => typeof name === 'string' ? path.resolve(root, name) : null);
   if (files.some((file, index) => !file || relativeIn(file, root) !== names[index] || !isPhotoFile(file))) return null;
@@ -146,7 +163,7 @@ async function scanLeafAssets(root, { includeSubdirectories, maxDepth = 5, pairR
   const requested = new Set(files.map(pathKey));
   if (files.some((file) => ignored.has(pathKey(file)) || managed.has(pathKey(path.basename(file))))) return null;
   const directPhotos = [];
-  const priorFiles = new Set();
+  const priorMembers = new Map();
   for (const photo of previous) {
     const relative = relativeIn(photo.path, directory);
     if (!relative) continue;
@@ -156,7 +173,7 @@ async function scanLeafAssets(root, { includeSubdirectories, maxDepth = 5, pairR
     } else {
       if (path.dirname(photo.path) !== directory) return null;
       directPhotos.push(photo);
-      for (const part of assetFiles(photo)) priorFiles.add(part.path);
+      for (const part of assetFiles(photo)) priorMembers.set(part.path, part);
     }
   }
   await ensureSourceParent(files[0], root);
@@ -176,16 +193,17 @@ async function scanLeafAssets(root, { includeSubdirectories, maxDepth = 5, pairR
     }
     if (entry.isFile() && isPhotoFile(file)) currentFiles.add(file);
   }
-  // Some watcher events report the old filename only. Discover the new stem from this directory's inventory.
-  const added = [...currentFiles].filter((file) => !priorFiles.has(file));
+  const added = [...currentFiles].filter((file) => !priorMembers.has(file));
   const missing = [...requested].filter((file) => !present.has(file));
   if (missing.length) {
-    const known = new Set([...priorFiles].map(pathKey));
-    // A missing old file with no local arrival may have moved to another directory or replaced an existing photo.
-    if (!added.length || missing.some((file) => !known.has(file))) return null;
+    const known = new Set([...priorMembers.keys()].map(pathKey));
+    if (missing.some((file) => !known.has(file))) return null;
   }
-  const removed = [...priorFiles].filter((file) => !currentFiles.has(file));
+  const removed = [...priorMembers.keys()].filter((file) => !currentFiles.has(file));
   const changed = [...files, ...added, ...removed];
+  if (new Set(changed).size > maxChanges) return null;
+  // An unrelated arrival does not explain a missing old name. Prove that every removal stayed local.
+  if (!await allRenamesStayLocal(removed, added, priorMembers)) return null;
   const key = pairRawWithJpg ? assetStem : pathKey;
   const touched = new Set(changed.map(key));
   const matches = (file) => touched.has(key(file));

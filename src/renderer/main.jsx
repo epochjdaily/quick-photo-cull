@@ -18,6 +18,7 @@ const directions = { previous: 'ArrowLeft', next: 'ArrowRight', batchUp: 'ArrowU
 
 function useBrowsingKeyboard(workspace, dialog, commands) {
   const handler = useRef(null)
+  const lastBusyRatingNotice = useRef(-Infinity)
   useLayoutEffect(() => {
     handler.current = (event) => {
       if (dialog || event.defaultPrevented || event.isComposing || workspace.opening) return
@@ -49,6 +50,21 @@ function useBrowsingKeyboard(workspace, dialog, commands) {
         if (!event.repeat) void workspace.undoLast()
         return
       }
+      const ratingKey = /^[0-3]$/.test(shortcut)
+      const reviewKey = action === 'delete' && workspace.starStage !== 'all'
+      if (workspace.starMode && workspace.path && !workspace.manager && (ratingKey || reviewKey)) {
+        event.preventDefault()
+        if (event.repeat) return
+        if (workspace.isStarRatingBusy()) {
+          const now = performance.now()
+          if (now - lastBusyRatingNotice.current >= 1000) {
+            lastBusyRatingNotice.current = now
+            workspace.toast('上一条评级还在处理，这次按键未执行。')
+          }
+        } else if (ratingKey) void workspace.rateCurrent(Number(shortcut))
+        else void workspace.reviewCurrent()
+        return
+      }
       if (workspace.deleting) return
       if (action === 'openFolder' || action === 'refresh') {
         event.preventDefault()
@@ -66,18 +82,7 @@ function useBrowsingKeyboard(workspace, dialog, commands) {
       if (workspace.manager || !workspace.path) return
 
       const batch = workspace.mode === 'batch'
-      if (workspace.starMode && /^[0-3]$/.test(shortcut)) {
-        event.preventDefault()
-        if (!event.repeat) void workspace.rateCurrent(Number(shortcut))
-        return
-      }
-      if (workspace.starMode && ['delete', 'deleteLeft', 'favorite'].includes(action)) {
-        if (action === 'delete' && workspace.starStage !== 'all') {
-          event.preventDefault()
-          if (!event.repeat) void workspace.reviewCurrent()
-        }
-        return
-      }
+      if (workspace.starMode && ['delete', 'deleteLeft', 'favorite'].includes(action)) return
       if (['pin', 'promotePin', 'burst'].includes(action)) {
         event.preventDefault()
         if (event.repeat) return
@@ -118,7 +123,7 @@ function useBrowsingKeyboard(workspace, dialog, commands) {
         const focus = workspace.batchFocus?.id
         if (directions[action]) {
           const id = moveBatchFocus(workspace.batchPhotos, focus, directions[action], batchColumnCount(workspace.batch.size, window.innerWidth))
-          if (id) workspace.focusBatch(id)
+          if (id && !commands.focusBatchCard(id)) workspace.focusBatch(id)
         } else if (action === 'delete') workspace.changeDraft(focus, 'remove')
         else if (action === 'batchSelect') workspace.changeDraft(focus, 'keep')
         else if (action === 'batchConfirm') {
@@ -154,6 +159,7 @@ function App() {
   const [showInfo, setShowInfo] = useState(false)
   const [showClipping, setShowClipping] = useState(false)
   const comparison = useRef(null)
+  const batchWorkspace = useRef(null)
   const burstInvocation = useRef(0)
   const latestTarget = useRef(null)
   const { current, previous, path, opening, deleting, photos, index, selection, mode, manager, batch, batchPhotos, pinnedPhotoId, activePane, preferences } = workspace
@@ -180,6 +186,13 @@ function App() {
 
   function focusComparison() {
     comparison.current?.focus({ preventScroll: true })
+  }
+
+  function focusBatchCard(id) {
+    const card = batchWorkspace.current?.querySelector(`[data-batch-id="${CSS.escape(String(id))}"]`)
+    if (!card || card.disabled) return false
+    card.focus()
+    return document.activeElement === card
   }
 
   function finishOpening() {
@@ -244,7 +257,7 @@ function App() {
     setRotations((values) => ({ ...values, [id]: ((values[id] ?? 0) + amount + 360) % 360 }))
   }
   useBrowsingKeyboard(workspace, dialog || workspace.stage.recovered, {
-    openFolder, openBurst, focusComparison, comparison, toggleInfo, toggleClipping, toggleImmersive, toggleZoom, rotate, openHelp,
+    openFolder, openBurst, focusComparison, focusBatchCard, comparison, toggleInfo, toggleClipping, toggleImmersive, toggleZoom, rotate, openHelp,
   })
   useAdjacentPreviews(mode === 'pair' && !manager ? photos : [], index)
 
@@ -270,7 +283,7 @@ function App() {
           onBack={workspace.closeManager} restore={workspace.restore} clear={workspace.clearRecent}
           openFavoritesFolder={workspace.openFavoritesFolder} syncFavorites={workspace.syncFavorites} />
       ) : mode === 'batch' ? (
-        <main className="batch-workspace">
+        <main className="batch-workspace" ref={batchWorkspace}>
           <BatchView key={path} photos={batchPhotos.map(decorate)} nextPhotos={workspace.nextBatchPhotos} groupNumber={batch.number}
             groupSize={batch.size} focusId={workspace.batchFocus?.id} drafts={workspace.batchDrafts}
             showInfo={showInfo} showClipping={showClipping} showSharpness={preferences.sharpness && Boolean(batch.scopeKeys)}

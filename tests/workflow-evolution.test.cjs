@@ -1,8 +1,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
-  cachePosition, candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, pinCurrentReference,
-  mergePhotos, promoteReference, rememberPosition, reopenPosition, replacePhotos, stepBatchGroup,
+  batchContext, cachePosition, candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, pinCurrentReference,
+  mergePhotos, positionBatch, promoteReference, rememberPosition, reopenPosition, replacePhotos, stepBatchGroup,
 } = require('../src/renderer/workspace-position.js');
 const { comparePhotoNames } = require('../src/shared/workspace-view.cjs');
 const { EMPTY_STAGE, burstMembership, burstNeighbors, predictStageChange, stageSummary } = require('../src/renderer/workflow.js');
@@ -83,6 +83,25 @@ test('remembered batch positions retain drafts and visited or burst pages by key
   const opened = reopenPosition(current, rememberPosition(burst));
   assert.deepEqual(getBatchPhotos(current, opened.batch).map(({ id }) => id), ['f', 'g', 'h']);
   assert.deepEqual(findScopePage(current, opened.batch, 1).photos.map(({ id }) => id), ['i', 'j', 'k', 'l']);
+});
+
+test('compact batch undo returns to the exact group and includes a renamed restoration', () => {
+  const photos = 'abcdefghijkl'.split('').map((id) => photo(id));
+  const first = photos.slice(0, 4).map(({ path }) => path);
+  const group = photos.slice(4, 8);
+  const batch = { ...EMPTY_BATCH, start: 4, number: 2, focusKey: photos[5].path,
+    drafts: { [photos[5].path]: 'keep', [photos[9].path]: 'remove' }, visited: { 1: first } };
+  const saved = batchContext({ photos, batch }, group);
+  assert.deepEqual(saved.groupKeys, group.map(({ path }) => path));
+  assert.equal('drafts' in saved, false);
+  assert.equal('visited' in saved, false);
+  const renamed = photo('f (1)');
+  const available = photos.map((entry) => entry.id === 'f' ? renamed : entry);
+  const live = { photos: available, batch: { ...batch, start: 8, number: 3, visited: { 1: first, 2: [photos[4].path] } } };
+  const positioned = positionBatch(live, saved, { [photos[5].path]: renamed.path });
+  assert.equal(positioned.focusKey, renamed.path);
+  assert.deepEqual(getBatchPhotos(available, positioned).map(({ id }) => id), ['e', 'f (1)', 'g', 'h']);
+  assert.deepEqual(getBatchPhotos(available, stepBatchGroup({ ...live, batch: positioned }, -1).batch).map(({ id }) => id), ['a', 'b', 'c', 'd']);
 });
 
 test('the in-memory cache evicts the least recently saved view position', () => {

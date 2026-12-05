@@ -210,6 +210,7 @@ function registerHandlers(service, staging, cache) {
     try {
       const snapshot = await service.refreshFolder(automatic ? changes : undefined);
       updateWatch(window, !automatic);
+      if (snapshot.patches) return { ...snapshot, staging: await staging.snapshot(snapshot.path, true) };
       return await folderSnapshot(snapshot);
     } catch (error) {
       if (changes !== undefined) watchedChanges = null;

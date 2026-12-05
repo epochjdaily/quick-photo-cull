@@ -1,4 +1,12 @@
-export function stageActions({ action, id, shortcut, ids, keepIds, batchAction }) {
+// @ts-check
+
+/**
+ * @typedef {{action: string, id?: string, shortcut?: string, force?: boolean}} StageAction
+ * @typedef {{action: string, id?: string, shortcut?: string, ids?: string[], keepIds?: string[], batchAction?: string}} StageRequest
+ */
+
+/** @param {StageRequest} request @returns {StageAction[]} */
+export function stageActions({ action, id, shortcut, ids = [], keepIds, batchAction }) {
   if (action !== 'batch') return [{ action, id, shortcut }]
   const keep = new Set(keepIds)
   if (batchAction === 'favorite') {
@@ -7,10 +15,19 @@ export function stageActions({ action, id, shortcut, ids, keepIds, batchAction }
   return ids.map((member) => ({ id: member, action: 'delete', force: !keep.has(member) }))
 }
 
+/** @param {{markedDelete: boolean, favorite: boolean|null, targets: unknown[]}} item */
 export function hasStageIntents({ markedDelete, favorite, targets }) {
   return markedDelete || favorite !== null || targets.length > 0
 }
 
+/**
+ * @template {{shortcut: string}} Target
+ * @template {{markedDelete: boolean, favorite: boolean|null, targets: Target[]}} Item
+ * @param {Item} item
+ * @param {{action: 'group', target: Target, force?: boolean}|{action: 'delete'|'favorite', target?: Target, force?: boolean}} intent
+ * @param {boolean} originalFavorite
+ * @returns {Item}
+ */
 export function applyStageIntent(item, { action, target, force }, originalFavorite) {
   if (action === 'delete') {
     const markedDelete = force ?? !item.markedDelete

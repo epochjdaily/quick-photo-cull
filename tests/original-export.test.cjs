@@ -4,7 +4,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { setTimeout: wait } = require('node:timers/promises');
 const { prepareOriginalExport, runOriginalExport } = require('../src/main/original-export.cjs');
-const { createTestRoot } = require('./test-temp.cjs');
+const { createTestDirectoryLink, createTestRoot } = require('./test-temp.cjs');
 
 async function fixture(t) {
   const { root, cleanup } = await createTestRoot('original-export');
@@ -198,14 +198,7 @@ test('rejects a destination that resolves to the source through a directory link
   await add(1, 'a.JPG');
   const { plan } = await prepare();
   const alias = path.join(target, 'alias');
-  try {
-    await fs.symlink(sourceFolder, alias, process.platform === 'win32' ? 'junction' : 'dir');
-  } catch (error) {
-    if (!['EPERM', 'EACCES', 'ENOSYS'].includes(error.code)) throw error;
-    t.skip(`Directory-link creation is unavailable to this test runner (${error.code}).`);
-    return;
-  }
-  assert.equal(await fs.realpath(alias), sourceFolder);
+  if (!await createTestDirectoryLink(t, sourceFolder, alias)) return;
   await assert.rejects(runOriginalExport(plan, alias), /之外/);
   assert.deepEqual(await fs.readdir(sourceFolder), ['a.JPG']);
 });
