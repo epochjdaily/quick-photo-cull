@@ -6,8 +6,8 @@ import { projectWorkspaceView, useStarCulling } from './use-star-culling.js'
 import { useStaging } from './use-staging.js'
 import { describeFailures, errorMessage } from './workspace-messages.js'
 import {
-  batchContext, candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, mergePhotos, photoKey,
-  persistentPosition, pinCurrentReference, positionBatch, promoteReference, rememberPosition, reopenPosition, replacePhotos, resumePosition, stepBatchGroup,
+  batchContext, cachePosition, candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, mergePhotos, photoKey,
+  persistentPosition, pinCurrentReference, positionBatch, promoteReference, reopenPosition, replacePhotos, resumePosition, stepBatchGroup,
 } from './workspace-position.js'
 import {
   DEFAULT_PREFERENCES, DEFAULT_VIEW, workspacePositionKey,
@@ -233,7 +233,7 @@ export function useWorkspace(api, defaults) {
       const nextView = { ...desired, ...result?.view }
       const previousKey = workspacePositionKey(source, previousView)
       if (previousKey !== workspacePositionKey(source, nextView)) {
-        positions.current.set(previousKey, rememberPosition(view.current))
+        cachePosition(positions.current, previousKey, view.current)
         if (nextView.workspace === 'stars') closeManager()
       }
       if (result?.photos) {
@@ -308,7 +308,7 @@ export function useWorkspace(api, defaults) {
         return false
       }
       const { path: openedPath, photos: openedPhotos } = opened
-      if (before.path) positions.current.set(workspacePositionKey(before.path, viewOptionsCurrent.current), rememberPosition(before))
+      if (before.path) cachePosition(positions.current, workspacePositionKey(before.path, viewOptionsCurrent.current), before)
       if (origin === 'group' && before.path && before.path !== openedPath) setHistory((stack) => [...stack, before.path])
       if (origin === 'choose') setHistory([])
       if (origin === 'return') setHistory((stack) => stack.slice(0, -1))

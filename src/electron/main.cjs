@@ -394,6 +394,9 @@ function registerHandlers(service, staging, cache) {
       }
       const isWrite = writeActions.has(action);
       if ((opening || refreshing) && isWrite && !parallelFolderActions.has(action)) {
+        if (action === 'rate-photos' || action === 'undo-rating') {
+          return { value: { folderBusy: opening ? '正在打开文件夹，请稍候再试。' : '正在刷新文件夹，请稍候再试。' } };
+        }
         return { error: '正在打开或刷新文件夹，请稍候。' };
       }
       const operation = Promise.resolve().then(() => handler(window, input));

@@ -4,12 +4,11 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { SettingsStore } = require('../src/main/settings-store.cjs');
 const { StagingStore } = require('../src/main/staging-store.cjs');
+const { createTestRoot } = require('./test-temp.cjs');
 
 async function fixture(t) {
-  const workspace = path.resolve(__dirname, '..');
-  const root = await fs.mkdtemp(path.join(workspace, '.desktop-test-staging-'));
-  assert.equal(path.dirname(root), workspace);
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const { root, cleanup } = await createTestRoot('staging');
+  t.after(cleanup);
   const folder = path.join(root, 'source');
   await fs.mkdir(folder);
   return { root, folder };

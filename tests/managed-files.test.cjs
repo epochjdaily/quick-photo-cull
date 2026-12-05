@@ -3,6 +3,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { test } = require('node:test');
 const groupCopy = require('../src/main/group-copy.cjs');
+const { createTestRoot } = require('./test-temp.cjs');
 
 const hashReads = [];
 const sha256 = groupCopy.sha256;
@@ -18,15 +19,14 @@ const originalBytes = 'before';
 const stamp = new Date('2026-11-17T00:00:00Z');
 
 async function fixture(t) {
-  const root = await fs.mkdtemp(path.resolve(__dirname, '..', '.managed-file-test-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const folder = await fs.realpath(root);
-  const source = path.join(folder, 'source');
+  const { root, cleanup } = await createTestRoot('managed-files');
+  t.after(cleanup);
+  const source = path.join(root, 'source');
   const original = path.join(source, 'image.jpg');
   await fs.mkdir(source);
   await fs.writeFile(original, originalBytes);
   await fs.utimes(original, stamp, stamp);
-  const service = new PhotoService({ dataDir: path.join(folder, 'data') });
+  const service = new PhotoService({ dataDir: path.join(root, 'data') });
   const { photos: [photo] } = await service.openFolder(source);
   hashReads.length = 0;
   return { service, original: photo.path, photo };

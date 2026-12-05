@@ -2,6 +2,8 @@ import { comparePhotoNames, compareViewPhotos } from '../shared/workspace-view.j
 
 export const EMPTY_BATCH = { start: 0, size: 4, number: 1, focusKey: '', drafts: {}, onlyKeys: null, visited: {}, scopeKeys: null }
 export const EMPTY_REFERENCE = { pinnedPhotoId: null, activePane: 'right', leftFallbackId: null }
+const NEIGHBOR_LIMIT = 16
+const POSITION_LIMIT = 35
 
 export function photoKey(photo) {
   return photo?.path || photo?.name || ''
@@ -94,25 +96,40 @@ function adjacentIndex(before, index, photos, preferred) {
 
 export function rememberPosition(state) {
   const { batch, photos, index, mode } = state
-  return { mode, photos, index, batch: { ...batch, startKey: photoKey(photos[batch.start]) } }
+  const { start, size, number, focusKey, drafts, onlyKeys, visited, scopeKeys } = batch
+  return {
+    mode, pair: { key: photoKey(photos[index]), index, ...neighbors(photos, index, photoKey) },
+    batch: { anchor: { key: photoKey(photos[start]), index: start, ...neighbors(photos, start, photoKey) },
+      size, number, focusKey, drafts, onlyKeys, visited, scopeKeys },
+  }
+}
+
+export function cachePosition(positions, key, state) {
+  positions.delete(key)
+  positions.set(key, rememberPosition(state))
+  if (positions.size > POSITION_LIMIT) positions.delete(positions.keys().next().value)
 }
 
 export function reopenPosition(photos, position, forceMode) {
   if (!position) return { index: 0, batch: EMPTY_BATCH, mode: forceMode || 'pair' }
-  const { batch, photos: oldPhotos, index, mode } = position
+  const { batch: { anchor, ...batch }, mode, pair } = position
+  const indexes = new Map(photos.map((photo, index) => [photoKey(photo), index]))
   return {
     mode: forceMode || mode,
-    index: adjacentIndex(oldPhotos, index, photos, photoKey(oldPhotos[index])),
-    batch: { ...batch, start: adjacentIndex(oldPhotos, batch.start, photos, batch.startKey) },
+    index: anchorIndex(indexes, photos.length, pair, pair.key),
+    batch: { ...batch, start: anchorIndex(indexes, photos.length, anchor, anchor.key) },
+  }
+}
+
+function neighbors(photos, index, keyFor) {
+  return {
+    next: photos.slice(index + 1, index + NEIGHBOR_LIMIT + 1).map(keyFor),
+    previous: photos.slice(Math.max(0, index - NEIGHBOR_LIMIT), index).reverse().map(keyFor),
   }
 }
 
 function positionAnchor(photos, index) {
-  return {
-    relativeName: relativeName(photos[index]), index,
-    next: photos.slice(index + 1, index + 17).map(relativeName),
-    previous: photos.slice(Math.max(0, index - 16), index).reverse().map(relativeName),
-  }
+  return { relativeName: relativeName(photos[index]), index, ...neighbors(photos, index, relativeName) }
 }
 
 export function persistentPosition(state, batchFocus) {
@@ -123,21 +140,21 @@ export function persistentPosition(state, batchFocus) {
   } }
 }
 
-function resumeIndex(photos, anchor) {
+function anchorIndex(indexes, length, anchor, key) {
   if (!anchor) return 0
-  const indexes = new Map(photos.map((photo, index) => [relativeName(photo), index]))
-  for (const name of [anchor.relativeName, ...(anchor.next ?? []), ...(anchor.previous ?? [])]) {
+  for (const name of [key, ...(anchor.next ?? []), ...(anchor.previous ?? [])]) {
     if (indexes.has(name)) return indexes.get(name)
   }
-  return Math.min(Math.max(0, anchor.index ?? 0), Math.max(0, photos.length - 1))
+  return Math.min(Math.max(0, anchor.index ?? 0), Math.max(0, length - 1))
 }
 
 export function resumePosition(photos, resume, forceMode) {
-  const start = resumeIndex(photos, resume?.batch)
+  const indexes = new Map(photos.map((photo, index) => [relativeName(photo), index]))
+  const start = anchorIndex(indexes, photos.length, resume?.batch, resume?.batch?.relativeName)
   const size = resume?.batch?.size === 6 ? 6 : 4
   const focus = photos.slice(start, start + size).find((photo) => relativeName(photo) === resume?.batch?.focusRelativeName)
   return {
-    mode: forceMode ?? resume?.mode ?? 'pair', index: resumeIndex(photos, resume?.pair),
+    mode: forceMode ?? resume?.mode ?? 'pair', index: anchorIndex(indexes, photos.length, resume?.pair, resume?.pair?.relativeName),
     batch: { ...EMPTY_BATCH, start, size, number: resume?.batch?.number ?? 1, focusKey: photoKey(focus) },
   }
 }
@@ -177,16 +194,17 @@ export function promoteReference(state) {
 }
 
 export function replacePhotos(state, photos, preferredPair) {
-  const next = reopenPosition(photos, rememberPosition(state))
-  const index = preferredPair ? adjacentIndex(state.photos, state.index, photos, photoKey(preferredPair)) : next.index
-  const reference = updateReference(state, photos, index)
   const previousPhoto = state.photos[state.index]
+  const index = adjacentIndex(state.photos, state.index, photos, photoKey(preferredPair ?? previousPhoto))
+  const { batch } = state
+  const start = adjacentIndex(state.photos, batch.start, photos, photoKey(state.photos[batch.start]))
+  const reference = updateReference(state, photos, index)
   const currentPhoto = photos[reference.index]
   return {
     ...state,
-    ...next,
     ...reference,
     photos,
+    batch: { ...batch, start },
     selection: state.selection + Number(previousPhoto?.id !== currentPhoto?.id || previousPhoto?.url !== currentPhoto?.url),
   }
 }

@@ -7,15 +7,15 @@ const { fileIdentity } = require('../src/main/managed-files.cjs');
 const { PhotoService } = require('../src/main/photo-service.cjs');
 const { RatingStore } = require('../src/main/rating-store.cjs');
 const { SettingsStore } = require('../src/main/settings-store.cjs');
+const { createTestRoot } = require('./test-temp.cjs');
 
 async function fixture(t) {
-  const directory = await fs.mkdtemp(path.resolve(__dirname, '..', '.rating-store-test-'));
-  const root = await fs.realpath(directory);
+  const { root, cleanup } = await createTestRoot('rating-store');
   const first = path.join(root, 'first');
   const second = path.join(root, 'second');
   const data = path.join(root, 'data');
   const ratings = path.join(data, 'ratings');
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  t.after(cleanup);
   await Promise.all([fs.mkdir(first), fs.mkdir(second)]);
   return { first, second, data, ratings, settings: new SettingsStore(data) };
 }

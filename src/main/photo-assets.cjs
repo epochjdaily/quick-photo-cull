@@ -145,9 +145,7 @@ async function scanLeafAssets(root, { includeSubdirectories, maxDepth = 5, pairR
   }
   const requested = new Set(files.map(pathKey));
   if (files.some((file) => ignored.has(pathKey(file)) || managed.has(pathKey(path.basename(file))))) return null;
-  const stems = new Set(files.map(assetStem));
-  const matches = (file) => pairRawWithJpg ? stems.has(assetStem(file)) : requested.has(pathKey(file));
-  const affected = [];
+  const directPhotos = [];
   const priorFiles = new Set();
   for (const photo of previous) {
     const relative = relativeIn(photo.path, directory);
@@ -155,9 +153,10 @@ async function scanLeafAssets(root, { includeSubdirectories, maxDepth = 5, pairR
     const parts = relative.split(path.sep);
     if (parts.length > 1) {
       if (requested.has(pathKey(path.join(directory, parts[0])))) return null;
-    } else if (matches(photo.path)) {
-      affected.push(photo);
-      for (const part of assetFiles(photo)) priorFiles.add(pathKey(part.path));
+    } else {
+      if (path.dirname(photo.path) !== directory) return null;
+      directPhotos.push(photo);
+      for (const part of assetFiles(photo)) priorFiles.add(part.path);
     }
   }
   await ensureSourceParent(files[0], root);
@@ -167,7 +166,7 @@ async function scanLeafAssets(root, { includeSubdirectories, maxDepth = 5, pairR
   const after = await probe(directory);
   if (!after?.isDirectory() || identity.dev !== after.dev || identity.ino !== after.ino || identity.birthtimeNs !== after.birthtimeNs) return null;
   const present = new Set();
-  const candidates = [];
+  const currentFiles = new Set();
   for (const entry of entries) {
     const file = path.join(directory, entry.name);
     const key = pathKey(file);
@@ -175,9 +174,23 @@ async function scanLeafAssets(root, { includeSubdirectories, maxDepth = 5, pairR
       if (!entry.isFile()) return null;
       present.add(key);
     }
-    if (entry.isFile() && isPhotoFile(file) && matches(file)) candidates.push(file);
+    if (entry.isFile() && isPhotoFile(file)) currentFiles.add(file);
   }
-  if ([...requested].some((file) => !present.has(file) && !priorFiles.has(file))) return null;
+  // Some watcher events report the old filename only. Discover the new stem from this directory's inventory.
+  const added = [...currentFiles].filter((file) => !priorFiles.has(file));
+  const missing = [...requested].filter((file) => !present.has(file));
+  if (missing.length) {
+    const known = new Set([...priorFiles].map(pathKey));
+    // A missing old file with no local arrival may have moved to another directory or replaced an existing photo.
+    if (!added.length || missing.some((file) => !known.has(file))) return null;
+  }
+  const removed = [...priorFiles].filter((file) => !currentFiles.has(file));
+  const changed = [...files, ...added, ...removed];
+  const key = pairRawWithJpg ? assetStem : pathKey;
+  const touched = new Set(changed.map(key));
+  const matches = (file) => touched.has(key(file));
+  const affected = directPhotos.filter((photo) => matches(photo.path));
+  const candidates = [...currentFiles].filter(matches);
   return { affected, assets: pairFiles(candidates, pairRawWithJpg, compare) };
 }
 

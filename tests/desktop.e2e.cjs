@@ -5,6 +5,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
 const { _electron: electron } = require('playwright');
 const sharp = require('sharp');
+const { createTestRoot } = require('./test-temp.cjs');
 
 const projectRoot = path.resolve(__dirname, '..');
 const undoKey = process.platform === 'darwin' ? 'Meta+z' : 'Control+z';
@@ -82,10 +83,9 @@ async function verifyBytes(filePath, bytes) {
   assert.deepEqual(await fs.readFile(filePath), bytes);
 }
 
-test('desktop culls, restores, groups, and compares a selected batch', { timeout: 100000 }, async () => {
-  const fixture = await fs.mkdtemp(path.join(projectRoot, '.desktop-test-'));
-  assert.equal(path.dirname(fixture), projectRoot);
-  assert.match(path.basename(fixture), /^\.desktop-test-/);
+test('desktop culls, restores, groups, and compares a selected batch', { timeout: 100000 }, async (t) => {
+  const { root: fixture, cleanup } = await createTestRoot('desktop-culling');
+  t.after(cleanup);
   const source = path.join(fixture, '源照片');
   const output = path.join(fixture, '输出');
   const groupSource = path.join(output, '小周');
@@ -305,7 +305,6 @@ test('desktop culls, restores, groups, and compares a selected batch', { timeout
     throw new Error(`${failure.message}\nDesktop state:\n${state}`, { cause: failure });
   } finally {
     if (application) await application.close();
-    await fs.rm(fixture, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -322,9 +321,9 @@ async function dropPath(page, filePath) {
   }
 }
 
-test('desktop opens a real drop and resumes staged culling with a pinned reference and EXIF', { timeout: 95000 }, async () => {
-  const fixture = await fs.mkdtemp(path.join(projectRoot, '.desktop-test-evolution-'));
-  assert.equal(path.dirname(fixture), projectRoot);
+test('desktop opens a real drop and resumes staged culling with a pinned reference and EXIF', { timeout: 95000 }, async (t) => {
+  const { root: fixture, cleanup } = await createTestRoot('desktop-evolution');
+  t.after(cleanup);
   const source = path.join(fixture, 'source');
   const output = path.join(fixture, 'output');
   const profile = path.join(fixture, 'profile');
@@ -451,14 +450,12 @@ test('desktop opens a real drop and resumes staged culling with a pinned referen
       await application.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 2 }); });
       await application.close();
     }
-    await fs.rm(fixture, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
-test('desktop shares RAW and JPEG stars through three rounds, undo, restart, and original export', { timeout: 100000 }, async () => {
-  const fixture = await fs.mkdtemp(path.join(projectRoot, '.desktop-test-stars-'));
-  assert.equal(path.dirname(fixture), projectRoot);
-  assert.match(path.basename(fixture), /^\.desktop-test-stars-/);
+test('desktop shares RAW and JPEG stars through three rounds, undo, restart, and original export', { timeout: 100000 }, async (t) => {
+  const { root: fixture, cleanup } = await createTestRoot('desktop-stars');
+  t.after(cleanup);
   const source = path.join(fixture, 'source');
   const output = path.join(fixture, 'output');
   const profile = path.join(fixture, 'profile');
@@ -491,6 +488,30 @@ test('desktop shares RAW and JPEG stars through three rounds, undo, restart, and
     const third = (count) => workflow.getByRole('button', { name: `三筛 ${count}`, exact: true });
     const all = () => workflow.getByRole('button', { name: '全部照片', exact: true });
     await first(5).waitFor();
+    await application.evaluate((_electron, folder) => {
+      const files = process.getBuiltinModule('node:fs/promises');
+      const original = files.readdir;
+      const gate = Promise.withResolvers();
+      globalThis.ratingRefreshTest = { started: false, release() { files.readdir = original; gate.resolve(); } };
+      files.readdir = async (directory, ...args) => {
+        if (directory === folder) {
+          globalThis.ratingRefreshTest.started = true;
+          await gate.promise;
+        }
+        return original(directory, ...args);
+      };
+    }, await fs.realpath(source));
+    try {
+      await page.evaluate(() => { window.ratingRefreshTest = window.photos.refreshFolder(); });
+      await waitFor(() => application.evaluate(() => globalThis.ratingRefreshTest.started), 'The refresh did not enter the main process');
+      await page.keyboard.press('1');
+      await page.getByText('正在刷新文件夹，请稍候再试。', { exact: true }).waitFor();
+      assert.equal(await page.getByText(/标记 1 星失败/u).count(), 0);
+      await first(5).waitFor();
+    } finally {
+      await application.evaluate(() => globalThis.ratingRefreshTest.release());
+      await page.evaluate(async () => { await window.ratingRefreshTest; delete window.ratingRefreshTest; });
+    }
     await page.keyboard.press('ArrowRight');
     await verifyCurrent(page, 'B.JPEG');
     await page.keyboard.press('ArrowRight');
@@ -612,12 +633,12 @@ test('desktop shares RAW and JPEG stars through three rounds, undo, restart, and
     throw new Error(`${failure.message}\nDesktop state:\n${state}`, { cause: failure });
   } finally {
     if (application) await application.close();
-    await fs.rm(fixture, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
-test('desktop refreshes a live folder, keeps the right frame, and can keep one photo from a batch', { timeout: 85000 }, async () => {
-  const fixture = await fs.mkdtemp(path.join(projectRoot, '.desktop-test-'));
+test('desktop refreshes a live folder, keeps the right frame, and can keep one photo from a batch', { timeout: 85000 }, async (t) => {
+  const { root: fixture, cleanup } = await createTestRoot('desktop-live-watch');
+  t.after(cleanup);
   const source = path.join(fixture, 'Images');
   const output = path.join(fixture, 'Output');
   let application;
@@ -743,6 +764,5 @@ test('desktop refreshes a live folder, keeps the right frame, and can keep one p
     throw new Error(`${failure.message}\nDesktop state:\n${state}`, { cause: failure });
   } finally {
     if (application) await application.close();
-    await fs.rm(fixture, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });

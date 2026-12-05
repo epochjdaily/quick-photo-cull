@@ -1,6 +1,5 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
-const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const test = require('node:test');
@@ -8,16 +7,12 @@ const sharp = require('sharp');
 const { ByteLru, createImageCache, createPreviewCancellation, normalizePreviewWidth } = require('../src/main/image-cache.cjs');
 const { extractRawPreview } = require('../src/main/raw-preview.cjs');
 const { readPhotoMetadata } = require('../src/main/photo-metadata.cjs');
+const { createTestRoot } = require('./test-temp.cjs');
 
 async function scratch(t) {
-  const base = path.resolve(os.tmpdir());
-  const folder = await fs.mkdtemp(path.join(base, 'quick-photo-imaging-'));
-  t.after(() => {
-    assert.equal(path.dirname(folder), base);
-    assert.match(path.basename(folder), /^quick-photo-imaging-[a-z0-9]+$/i);
-    return fs.rm(folder, { recursive: true, force: true });
-  });
-  return folder;
+  const { root, cleanup } = await createTestRoot('imaging');
+  t.after(cleanup);
+  return root;
 }
 
 function jpeg(width, height) {

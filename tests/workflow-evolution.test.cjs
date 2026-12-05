@@ -1,8 +1,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
-  candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, pinCurrentReference,
-  mergePhotos, promoteReference, replacePhotos,
+  cachePosition, candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, pinCurrentReference,
+  mergePhotos, promoteReference, rememberPosition, reopenPosition, replacePhotos, stepBatchGroup,
 } = require('../src/renderer/workspace-position.js');
 const { comparePhotoNames } = require('../src/shared/workspace-view.cjs');
 const { EMPTY_STAGE, burstMembership, burstNeighbors, predictStageChange, stageSummary } = require('../src/renderer/workflow.js');
@@ -36,6 +36,64 @@ test('burst page membership survives removing files from an earlier page', () =>
   assert.deepEqual(getBatchPhotos(remaining, batch).map((item) => item.id), ['d', 'f', 'g']);
   assert.deepEqual(findScopePage(remaining, batch, 1).photos.map((item) => item.id), ['h', 'i']);
   assert.equal(findScopePage(remaining, batch, -1), null);
+});
+
+test('cached positions keep bounded keys and restore the same, next, or previous photograph', () => {
+  const photos = Array.from({ length: 50 }, (_, index) => ({ ...photo(String(index)), previewUrl: 'cached-image-metadata' }));
+  const index = 25;
+  const remembered = rememberPosition({ photos, index, mode: 'pair', batch: { ...EMPTY_BATCH, start: index } });
+  assert.equal('photos' in remembered, false);
+  assert.equal(JSON.stringify(remembered).includes('cached-image-metadata'), false);
+  assert.deepEqual(remembered.pair.next, photos.slice(26, 42).map(({ path }) => path));
+  assert.deepEqual(remembered.pair.previous, photos.slice(9, 25).reverse().map(({ path }) => path));
+
+  for (const [available, expected] of [[['24', '25', '26'], '25'], [['24', '26'], '26'], [['24'], '24']]) {
+    const current = photos.filter(({ id }) => available.includes(id)).map((item) => ({ ...item, id: `new-${item.id}` }));
+    const opened = reopenPosition(current, remembered);
+    assert.equal(current[opened.index].id, `new-${expected}`);
+    assert.equal(current[opened.batch.start].id, `new-${expected}`);
+  }
+});
+
+test('live replacement can still reach the old next photograph beyond the cached neighbor window', () => {
+  const photos = Array.from({ length: 100 }, (_, index) => photo(String(index)));
+  const state = { ...EMPTY_REFERENCE, photos, index: 50, selection: 0, batch: { ...EMPTY_BATCH, start: 50 }, mode: 'pair' };
+  // Reverse the order of the survivors to make old-next and clamped-index fallbacks distinguishable.
+  const surviving = [photos[97], photos[3]];
+  const live = replacePhotos(state, surviving);
+  assert.equal(live.photos[live.index].id, '97');
+  assert.equal(live.batch.start, live.index);
+  assert.equal(reopenPosition(surviving, rememberPosition(state)).index, 1);
+});
+
+test('remembered batch positions retain drafts and visited or burst pages by key', () => {
+  const photos = 'abcdefghijkl'.split('').map((id) => photo(id));
+  const drafts = { [photos[7].path]: 'keep' };
+  const visited = { 1: photos.slice(0, 4).map(({ path }) => path) };
+  const initial = { photos, index: 4, mode: 'batch', batch: { ...EMPTY_BATCH, start: 4, number: 2, focusKey: photos[7].path, drafts, visited } };
+  const current = photos.filter(({ id }) => !['b', 'e'].includes(id));
+  const position = reopenPosition(current, rememberPosition(initial));
+  assert.deepEqual(position.batch.drafts, drafts);
+  assert.equal(position.batch.focusKey, photos[7].path);
+  assert.equal(current[position.batch.start].id, 'f');
+  const previous = stepBatchGroup({ photos: current, batch: position.batch }, -1);
+  assert.deepEqual(getBatchPhotos(current, previous.batch).map(({ id }) => id), ['a', 'c', 'd']);
+
+  const burst = { ...initial, batch: { ...initial.batch, scopeKeys: photos.map(({ path }) => path) } };
+  const opened = reopenPosition(current, rememberPosition(burst));
+  assert.deepEqual(getBatchPhotos(current, opened.batch).map(({ id }) => id), ['f', 'g', 'h']);
+  assert.deepEqual(findScopePage(current, opened.batch, 1).photos.map(({ id }) => id), ['i', 'j', 'k', 'l']);
+});
+
+test('the in-memory cache evicts the least recently saved view position', () => {
+  const state = { photos: [photo('a')], index: 0, mode: 'pair', batch: EMPTY_BATCH };
+  const positions = new Map();
+  for (let folder = 0; folder < 35; folder++) cachePosition(positions, String(folder), state);
+  cachePosition(positions, '0', state);
+  cachePosition(positions, '35', state);
+  assert.equal(positions.size, 35);
+  assert.equal(positions.has('0'), true);
+  assert.equal(positions.has('1'), false);
 });
 
 test('restored photos sort with the main process collation and name tie-breaker', () => {

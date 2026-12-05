@@ -10,13 +10,13 @@ const { DEFAULT_GROUP_ORDER } = require('../src/shared/shortcuts.cjs');
 const { fingerprint } = require('../src/main/managed-files.cjs');
 const { StagingStore } = require('../src/main/staging-store.cjs');
 const { watchPhotoFolder } = require('../src/main/folder-watch.cjs');
+const { createTestRoot } = require('./test-temp.cjs');
 
 async function fixture(t, trashItem) {
-  const root = await fs.mkdtemp(path.resolve(__dirname, '..', '.photo-culling-test-'));
+  const { root, cleanup } = await createTestRoot('backend');
   const source = path.join(root, '照片 #1');
   const outputs = path.join(root, '分类');
   const dataDir = path.join(root, '数据');
-  await Promise.all([fs.mkdir(source), fs.mkdir(outputs)]);
   const recycled = [];
   const fakeTrash = trashItem ?? (async (item) => {
     recycled.push(item);
@@ -25,11 +25,12 @@ async function fixture(t, trashItem) {
   const service = new PhotoService({ dataDir, trashItem: fakeTrash });
   t.after(async () => {
     try {
-      await service.flushPositions();
+      await Promise.all([service.flushPositions(), service.flushRatings()]);
     } finally {
-      await fs.rm(root, { recursive: true, force: true });
+      await cleanup();
     }
   });
+  await Promise.all([fs.mkdir(source), fs.mkdir(outputs)]);
   return { root, source, outputs, dataDir, service, recycled, fakeTrash };
 }
 

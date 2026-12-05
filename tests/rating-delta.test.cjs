@@ -4,14 +4,18 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { PhotoService } = require('../src/main/photo-service.cjs');
 const { DEFAULT_VIEW, compareViewPhotos, matchesRating, mergeWorkspaceView } = require('../src/shared/workspace-view.cjs');
+const { createTestRoot } = require('./test-temp.cjs');
 
 async function fixture(t, sources) {
-  const root = await fs.mkdtemp(path.resolve(__dirname, '..', '.rating-delta-test-'));
+  const { root, cleanup } = await createTestRoot('rating-delta');
   const source = path.join(root, 'source');
   const service = new PhotoService({ dataDir: path.join(root, 'data') });
   t.after(async () => {
-    await Promise.all([service.flushPositions(), service.flushRatings()]);
-    await fs.rm(root, { recursive: true, force: true });
+    try {
+      await Promise.all([service.flushPositions(), service.flushRatings()]);
+    } finally {
+      await cleanup();
+    }
   });
   await fs.mkdir(source);
   await Promise.all(Object.entries(sources).map(([name, contents]) => fs.writeFile(path.join(source, name), contents)));

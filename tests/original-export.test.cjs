@@ -4,12 +4,13 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { setTimeout: wait } = require('node:timers/promises');
 const { prepareOriginalExport, runOriginalExport } = require('../src/main/original-export.cjs');
+const { createTestRoot } = require('./test-temp.cjs');
 
 async function fixture(t) {
-  const root = await fs.mkdtemp(path.resolve(__dirname, '..', '.original-export-test-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const sourceFolder = path.join(await fs.realpath(root), 'source');
-  const target = path.join(await fs.realpath(root), 'target');
+  const { root, cleanup } = await createTestRoot('original-export');
+  t.after(cleanup);
+  const sourceFolder = path.join(root, 'source');
+  const target = path.join(root, 'target');
   await Promise.all([fs.mkdir(sourceFolder), fs.mkdir(target)]);
   const photos = [];
 

@@ -2,8 +2,8 @@ import { useRef, useState } from 'react'
 import { compareViewPhotos, sameWorkspaceView } from '../shared/workspace-view.js'
 import { EMPTY_STAR_COUNTS, reviewChange, roundRating, workspacePositionKey } from './workflow.js'
 import {
-  batchContext, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, nextSortedPhoto, photoKey,
-  positionBatch, rememberPosition, reopenPosition, replacePhotos,
+  batchContext, cachePosition, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, nextSortedPhoto, photoKey,
+  positionBatch, reopenPosition, replacePhotos,
 } from './workspace-position.js'
 
 const EMPTY_FORMAT_COUNTS = { all: 0, raw: 0, jpg: 0 }
@@ -138,6 +138,10 @@ export function useStarCulling({
         batch: initial.mode === 'batch' ? batchContext(initial) : null,
       }
       const result = await api.ratePhotos({ path: source, changes })
+      if (result?.folderBusy) {
+        notify(result.folderBusy)
+        return false
+      }
       if (result.changedRatingIds?.length) {
         const history = historyByFolder.current.get(source) ?? []
         history.push(context)
@@ -194,6 +198,10 @@ export function useStarCulling({
     if (!api?.undoRating || !undoAvailable.current) return false
     return runStarTask('撤销星级操作', async (source) => {
       const result = await api.undoRating({ path: source })
+      if (result?.folderBusy) {
+        notify(result.folderBusy)
+        return false
+      }
       const previous = historyByFolder.current.get(source)?.pop()
       const context = result.ratingUndoIds?.length ? previous : null
       const currentView = viewOptionsCurrent.current
@@ -212,7 +220,7 @@ export function useStarCulling({
       }
       const nextView = { ...currentView, ...projection.view }
       const currentKey = workspacePositionKey(source, currentView)
-      if (currentKey !== workspacePositionKey(source, nextView)) positions.current.set(currentKey, rememberPosition(view.current))
+      if (currentKey !== workspacePositionKey(source, nextView)) cachePosition(positions.current, currentKey, view.current)
       showCounts(projection)
       showRatingState(projection)
       showView(nextView)
