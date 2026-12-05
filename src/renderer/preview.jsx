@@ -8,6 +8,7 @@ export const Preview = memo(function Preview({
   side, photo, zoom, setZoom, onReady, pinned = false, active = side === 'right', onActivate,
   pinHint, showInfo, showClipping, sharpnessRank, rotation, onPhotoContextMenu,
 }) {
+  const name = photo?.previewName ?? photo?.name
   return (
     <section className={`preview-panel ${side === 'right' ? 'preview-panel--current' : ''}`}
       aria-label={side === 'right' ? '当前照片' : pinned ? '锁定参考图' : '上一张照片'}
@@ -19,7 +20,7 @@ export const Preview = memo(function Preview({
       <header className="preview-heading">
         <h2>{side === 'right' ? '当前照片' : pinned ? '参考图' : '上一张'}</h2>
         {pinned && <span className="photo-badge photo-badge--pinned">{pinHint || '已锁定参考图 · P 解锁'}</span>}
-        {photo?.favorite && <span className="favorite-indicator" title="已收藏"><Icon name="star" size={19} filled /><span className="visually-hidden">已收藏</span></span>}
+        {photo?.favorite && !photo.starMode && <span className="favorite-indicator" title="已收藏"><Icon name="star" size={19} filled /><span className="visually-hidden">已收藏</span></span>}
       </header>
       {photo ? <PreviewImage key={photo.id} photo={photo} zoom={zoom} setZoom={setZoom} onReady={onReady}
         showInfo={showInfo} showClipping={showClipping} sharpnessRank={sharpnessRank} rotation={rotation} /> : (
@@ -28,7 +29,7 @@ export const Preview = memo(function Preview({
           <span>{side === 'left' ? '没有上一张照片' : '暂无照片'}</span>
         </div>
       )}
-      <div className="preview-filename" title={photo?.name ?? ''}>{photo?.name ?? '—'}</div>
+      <div className="preview-filename" title={name ?? ''}>{name ?? '—'}</div>
     </section>
   )
 })
@@ -52,7 +53,8 @@ export function PreviewImage({
   const geometry = image ? imageGeometry(frame, image, effectiveZoom, getScale(), rotation) : null
   const imageStyle = geometry ? orientedImageStyle(geometry, rotation) : undefined
   const failed = medium.failed && !image
-  const raw = photo.raw === true || /\.(?:arw|cr[23]|nef|raf|dng|orf|rw2)$/i.test(photo.name)
+  const name = photo.previewName ?? photo.name
+  const raw = photo.embeddedPreview ?? (photo.raw === true || /\.(?:arw|cr[23]|nef|raf|dng|orf|rw2)$/i.test(name))
 
   const ready = Boolean(imageStyle)
   useLayoutEffect(() => {
@@ -133,7 +135,7 @@ export function PreviewImage({
         if (event.detail && suppressClick.current) event.stopPropagation()
       }}>
       {image && imageStyle && (
-        <img alt={compact ? '' : photo.name} src={image.src} draggable={false} className="preview-image"
+        <img alt={compact ? '' : name} src={image.src} draggable={false} className="preview-image"
           fetchPriority={priority} style={imageStyle} />
       )}
       {showClipping && image && imageStyle && <ClippingMask image={image.image} style={imageStyle} />}
@@ -143,8 +145,8 @@ export function PreviewImage({
         src={photo.thumbnailUrl} alt="" draggable={false} />}
       {!image && <span className="preview-message preview-message--overlay">
         {failed ? <Icon name="warning" size={compact ? 25 : 34} /> : <span className="busy-spinner" aria-hidden="true" />}
-        <span>{failed ? raw ? '无可用内嵌预览，仅支持文件管理' : '无法预览此照片' : '正在加载照片…'}</span>
-        {!compact && <small>{photo.name}</small>}
+        <span>{failed ? raw ? (photo.starMode ? '无可用内嵌预览' : '无可用内嵌预览，仅支持文件管理') : '无法预览此照片' : '正在加载照片…'}</span>
+        {!compact && <small>{name}</small>}
       </span>}
     </Viewport>
   )
@@ -155,7 +157,11 @@ export function PhotoBadges({ photo, sharpnessRank }) {
   const groups = photo?.groups ?? photo?.groupShortcuts ?? photo?.grouped ?? []
   const format = photo?.formatLabel ?? photo?.format
   const labels = [
-    ...(format === 'RAW+JPG' ? [format] : []),
+    ...(photo?.starMode && photo.rating ? [`${photo.rating}★`] : []),
+    ...(photo?.starMode && photo.skipped ? ['已跳过'] : []),
+    ...(photo?.starMode && photo.ratingConflict ? ['配对评分待确认'] : []),
+    ...(format && photo?.companions?.length ? [format] : []),
+    ...(photo?.starMode && photo.embeddedPreview ? ['RAW 内嵌预览'] : []),
     ...(stage?.markedDelete ? ['待移走'] : []),
     ...(stage?.markedFavorite ? ['待收藏'] : []),
     ...(stage?.groups?.length ? ['待分组 ' + stage.groups.length] : []),
@@ -168,15 +174,16 @@ export function PhotoBadges({ photo, sharpnessRank }) {
 
 export function PhotoHud({ photo }) {
   const [record, setRecord] = useState(null)
+  const { id, previewName } = photo
   useEffect(() => {
     if (!window.photos?.getMetadata) return undefined
     let active = true
-    void window.photos.getMetadata(photo.id).then((result) => {
-      if (active) setRecord({ id: photo.id, result })
+    void window.photos.getMetadata(id).then((result) => {
+      if (active) setRecord({ id, previewName, result })
     }).catch(() => {})
     return () => { active = false }
-  }, [photo.id])
-  const metadata = record?.id === photo.id ? record.result : null
+  }, [id, previewName])
+  const metadata = record?.id === id && record.previewName === previewName ? record.result : null
   const date = metadata?.capturedAt ? new Date(metadata.capturedAt) : null
   const fields = [
     date && !Number.isNaN(date.valueOf()) ? date.toLocaleString() : '',

@@ -210,6 +210,8 @@ async function extractFromFile(file, expected, signal) {
   }
 }
 
+// Keep the subscriber cancellation contract aligned with preview-media.js. Only the last
+// active subscriber may abort shared work, and it removes the pending entry before aborting.
 function subscribe(key, work, signal) {
   return new Promise((resolve, reject) => {
     let listening = true;

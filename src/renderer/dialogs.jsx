@@ -96,7 +96,7 @@ export function ShortcutDialog({ values, groups, onSave, onClose }) {
               </div>
             ))}
           </div>
-          <p className="dialog-note">单独按数字键用于照片分组。分组键在当前目录的分组设置中修改。</p>
+          <p className="dialog-note">文件管理中的数字键用于分组，星级选片中的 0–3 用于评级。分组键在当前目录的分组设置中修改。</p>
           {error && <p className="dialog-error" role="alert"><Icon name="warning" size={17} />{error}</p>}
         </div>
         <footer className="dialog-footer">

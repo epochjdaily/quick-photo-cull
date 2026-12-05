@@ -10,6 +10,7 @@ import './batch.css'
 
 export { batchColumnCount, moveBatchFocus } from './batch-navigation.js'
 
+// A first click stays tentative while the desktop double-click can still choose just this photo.
 const DOUBLE_CLICK_MS = 500
 
 function useNextBatchPreviews(photos, busy) {
@@ -103,8 +104,9 @@ function useBatchPick(groupKey, busy, onToggle, onKeepOnly) {
 function BatchCard({
   photo, draft, active, first, busy, onFocus, onPick, onMarkRemove, onFavorite, onExpand, onReady,
   showInfo, showClipping, sharpnessRank, zoom, setZoom, rotation, onPhotoContextMenu,
-  selectKey, keepOnlyKey, favoriteKey, removeKey,
+  selectKey, keepOnlyKey, favoriteKey, removeKey, starBatch,
 }) {
+  const name = photo.previewName ?? photo.name
   const selected = draft === 'keep'
   const marked = draft === 'remove'
   const stateLabel = selected ? '已勾选' : marked ? '待移走' : ''
@@ -115,8 +117,9 @@ function BatchCard({
         onPhotoContextMenu(photo)
       } : undefined}>
       <button type="button" className="batch-card__pick" data-batch-id={photo.id} tabIndex={active ? 0 : -1}
-        aria-label={`${photo.name}${stateLabel ? `，${stateLabel}` : ''}`} aria-pressed={selected}
-        title={`勾选（${selectKey}） · 双击仅保留这张（${keepOnlyKey}）`}
+        aria-label={`${name}${stateLabel ? `，${stateLabel}` : ''}`} aria-pressed={selected}
+        title={starBatch == null ? `勾选（${selectKey}） · 双击仅保留这张（${keepOnlyKey}）`
+          : starBatch ? `勾选升为 ${starBatch} 星（${selectKey}） · 双击仅晋级此张` : name}
         disabled={busy} onFocus={() => onFocus(photo.id)} onClick={(event) => onPick(photo.id, event.detail)}
         onKeyDown={(event) => { if (event.repeat && event.key === ' ') event.preventDefault() }}>
         <PreviewImage photo={photo} zoom={zoom} setZoom={setZoom} rotation={rotation} compact
@@ -124,11 +127,12 @@ function BatchCard({
           sharpnessRank={sharpnessRank} />
         <span className="batch-card__label">
           <span className="batch-card__check" aria-hidden="true">{selected && <Icon name="check" size={13} />}</span>
-          <span className="batch-card__filename" title={photo.name}>{photo.name}</span>
+          <span className="batch-card__filename" title={name}>{name}</span>
           {stateLabel && <span className="batch-card__draft">{stateLabel}</span>}
         </span>
       </button>
       <div className="batch-card__actions">
+        {starBatch == null && <>
         <button type="button" className="icon-button" aria-label={`${photo.favorite ? '取消收藏' : '收藏'} ${photo.name}`}
           title={`${photo.favorite ? '取消收藏' : '收藏'}（${favoriteKey}）`} aria-pressed={Boolean(photo.favorite)} disabled={busy}
           onFocus={() => onFocus(photo.id)} onClick={() => onFavorite(photo.id)}>
@@ -138,7 +142,8 @@ function BatchCard({
           aria-pressed={marked} disabled={busy} onFocus={() => onFocus(photo.id)} onClick={() => onMarkRemove(photo.id)}>
           <Icon name="trash" size={16} />
         </button>
-        <button type="button" className="icon-button" aria-label={`放大 ${photo.name}`} title="查看原尺寸"
+        </>}
+        <button type="button" className="icon-button" aria-label={`放大 ${name}`} title="查看原尺寸"
           disabled={busy} onFocus={() => onFocus(photo.id)} onClick={() => onExpand(photo.id)}>
           <Icon name="fit" size={16} />
         </button>
@@ -164,7 +169,7 @@ function BatchDetail({ photo, onClose, showInfo, showClipping, sharpnessRank, ro
         onPhotoContextMenu(photo)
       } : undefined}>
         <div className="batch-detail__header">
-          <h2 id="batch-detail-name" title={photo.name}>{photo.name}</h2>
+          <h2 id="batch-detail-name" title={photo.previewName ?? photo.name}>{photo.previewName ?? photo.name}</h2>
           <div className="batch-detail__actions">
             <button type="button" className="button" onClick={() => setZoom(FIT_ZOOM)} aria-pressed={zoom === FIT_ZOOM}>适应窗格</button>
             <button type="button" className="button" onClick={() => setZoom(PIXEL_ZOOM)} aria-pressed={zoom === PIXEL_ZOOM}>100%</button>
@@ -182,7 +187,7 @@ function BatchDetail({ photo, onClose, showInfo, showClipping, sharpnessRank, ro
 export function BatchView({
   photos, nextPhotos, groupNumber, groupSize, focusId, drafts, busy, progress, canPrevious, canNext, shortcuts,
   onSetSize, onPreviousGroup, onNextGroup, onFocus, onToggle, onMarkRemove, onFavorite, onFavoriteSelected, onConfirm, onReady,
-  showInfo, showClipping, showSharpness, groupPages, rotations, onKeepOnly, onPhotoContextMenu,
+  showInfo, showClipping, showSharpness, groupPages, rotations, onKeepOnly, onPhotoContextMenu, starBatch = null, empty,
 }) {
   const [detailId, setDetailId] = useState(null)
   const [zoom, setZoom] = useState(FIT_ZOOM)
@@ -194,7 +199,7 @@ export function BatchView({
   const sharpnessRanks = useSharpnessRanks(photos, showSharpness)
   const groupKey = photos.map((photo) => photo.id).join('|')
   const groupKeyRef = useRef(null)
-  const { pendingId, pickCard } = useBatchPick(groupKey, busy, onToggle, onKeepOnly)
+  const { pendingId, pickCard } = useBatchPick(groupKey, busy || starBatch === 0, onToggle, onKeepOnly)
   function displayDraft(id) {
     const draft = drafts[id]
     if (id !== pendingId) return draft
@@ -273,37 +278,40 @@ export function BatchView({
             <BatchCard key={photo.id} photo={photo} draft={displayDraft(photo.id)} active={photo.id === activeId} first={index === 0}
               busy={busy} onFocus={onFocus} onPick={pickCard} onMarkRemove={onMarkRemove} onFavorite={onFavorite}
               onExpand={setDetailId} onReady={photoReady} zoom={zoom} setZoom={setZoom} rotation={rotations?.[photo.id]}
-              onPhotoContextMenu={onPhotoContextMenu} selectKey={selectKey} keepOnlyKey={keepOnlyKey} favoriteKey={favoriteKey} removeKey={removeKey}
+              onPhotoContextMenu={onPhotoContextMenu} selectKey={selectKey} keepOnlyKey={keepOnlyKey} favoriteKey={favoriteKey} removeKey={removeKey} starBatch={starBatch}
               showInfo={showInfo} showClipping={showClipping} sharpnessRank={sharpnessRanks[photo.id]} />
           ))}
         </div>
-      ) : (
+      ) : empty ?? (
         <div className="batch-view__empty">
           <Icon name="image" size={34} />
           <p>此组没有可预览的照片。</p>
         </div>
       )}
 
-      <footer className="batch-view__footer">
+      {starBatch !== 0 && <footer className="batch-view__footer">
         <div className="batch-view__summary" aria-live="polite">
           {busy ? (
             <span className="batch-view__progress"><span className="busy-spinner" aria-hidden="true" />
               {progress?.total ? `正在处理 ${progress.done ?? 0} / ${progress.total} 张` : '正在处理本组照片…'}</span>
+          ) : starBatch ? (
+            <><strong>升为 {starBatch} 星 {kept} 张 · {starBatch === 1 ? '跳过' : `保留 ${starBatch - 1} 星`} {pendingRemoval} 张</strong>
+              <span className="batch-view__hint">{selectKey} 勾选</span></>
           ) : kept ? (
             <><strong>保留 {kept} 张，移入最近删除 {pendingRemoval} 张</strong>
               <span className="batch-view__hint">{selectKey} 勾选</span></>
           ) : <strong>勾选至少一张要保留的照片</strong>}
         </div>
         <div className="batch-view__submit">
-          <button type="button" className="button" disabled={busy || !kept} onClick={onFavoriteSelected}>
+          {starBatch == null && <button type="button" className="button" disabled={busy || !kept} onClick={onFavoriteSelected}>
             <Icon name="star" size={16} />仅收藏所选
-          </button>
-          <button type="button" className="button button--primary" disabled={busy || !kept} onClick={onConfirm}
+          </button>}
+          <button type="button" className="button button--primary" disabled={busy || (starBatch ? !photos.length : !kept)} onClick={onConfirm}
             aria-label="确认本组" title={`确认本组（${confirmKey}）`}>
             确认本组<span className="batch-view__submit-key" aria-hidden="true">{confirmKey}</span>
           </button>
         </div>
-      </footer>
+      </footer>}
       {detail && <BatchDetail key={detail.id} photo={detail} onClose={() => setDetailId(null)}
         showInfo={showInfo} showClipping={showClipping} sharpnessRank={sharpnessRanks[detail.id]}
         rotation={rotations?.[detail.id]} onPhotoContextMenu={onPhotoContextMenu} />}

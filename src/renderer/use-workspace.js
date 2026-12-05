@@ -1,37 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_GROUP_ORDER } from '../shared/shortcuts.js'
+import { compareViewPhotos } from '../shared/workspace-view.js'
+import { useManagedViews } from './use-managed-views.js'
+import { projectWorkspaceView, useStarCulling } from './use-star-culling.js'
+import { useStaging } from './use-staging.js'
+import { describeFailures, errorMessage } from './workspace-messages.js'
 import {
-  candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, mergePhotos, photoKey,
-  persistentPosition, pinCurrentReference, promoteReference, rememberPosition, reopenPosition, replacePhotos, resumePosition, stepBatchGroup,
+  batchContext, candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, mergePhotos, photoKey,
+  persistentPosition, pinCurrentReference, positionBatch, promoteReference, rememberPosition, reopenPosition, replacePhotos, resumePosition, stepBatchGroup,
 } from './workspace-position.js'
-import { DEFAULT_PREFERENCES, DEFAULT_VIEW, EMPTY_STAGE, predictStageChange } from './workflow.js'
+import {
+  DEFAULT_PREFERENCES, DEFAULT_VIEW, workspacePositionKey,
+} from './workflow.js'
 
 const EMPTY_GROUPS = { outputRoot: '', bindings: {}, order: DEFAULT_GROUP_ORDER }
 const EMPTY_WORKSPACE = { path: null, photos: [], index: 0, selection: 0, groups: EMPTY_GROUPS, mode: 'pair', batch: EMPTY_BATCH, ...EMPTY_REFERENCE }
 const EMPTY_COUNTS = { deleted: 0, favorite: 0, total: 0 }
 
-function errorMessage(error) {
-  const message = error instanceof Error ? error.message : String(error ?? '')
-  return message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '') || '请重试。'
-}
-
 function copyKey(photo, groups, shortcut) {
   return JSON.stringify([photoKey(photo), groups.outputRoot, shortcut, groups.bindings[shortcut]])
-}
-
-function describeFailures(failures) {
-  return failures.map((item) => [item.name || item.id, item.error || item.reason, item.path].filter(Boolean).join(' · ')).join('；')
-}
-
-function batchContext(state) {
-  const { batch, photos } = state
-  return { ...batch, startKey: photoKey(photos[batch.start]) }
-}
-
-function positionBatch(state, context) {
-  const { startKey, start, ...values } = context
-  const exact = state.photos.findIndex((photo) => photoKey(photo) === startKey)
-  return { ...state.batch, ...values, start: exact < 0 ? Math.min(start, Math.max(0, state.photos.length - 1)) : exact }
 }
 
 export function useWorkspace(api, defaults) {
@@ -48,12 +35,11 @@ export function useWorkspace(api, defaults) {
   const [readyReference, setReadyReference] = useState(null)
   const [preferences, setPreferences] = useState(DEFAULT_PREFERENCES)
   const [viewOptions, setViewOptions] = useState(DEFAULT_VIEW)
-  const [stage, setStage] = useState(EMPTY_STAGE)
-  const [stageBusy, setStageBusy] = useState(false)
+  const [changingView, setChangingView] = useState(false)
+  const [captureSort, setCaptureSort] = useState(null)
   const [copyResults, setCopyResults] = useState({})
   const [notices, setNotices] = useState([])
   const [history, setHistory] = useState([])
-  const [manager, setManager] = useState(null)
   const [progress, setProgress] = useState(null)
   const view = useRef(workspace)
   const activePath = useRef(null)
@@ -65,13 +51,11 @@ export function useWorkspace(api, defaults) {
   const undoLock = useRef(false)
   const pendingCopies = useRef(new Set())
   const recordedCopies = useRef(new Map())
-  const managerRequest = useRef(0)
   const undoRequest = useRef(0)
   const viewRequest = useRef(0)
-  const stageRequest = useRef(0)
   const positionRequest = useRef(0)
-  const stageCurrent = useRef(EMPTY_STAGE)
   const viewOptionsCurrent = useRef(DEFAULT_VIEW)
+  const pendingView = useRef(null)
   const noticeSequence = useRef(0)
   const timers = useRef(new Map())
   const diskTiming = useRef({ path: null, recent: [], prompted: false })
@@ -80,7 +64,10 @@ export function useWorkspace(api, defaults) {
   useEffect(() => {
     const stopBatch = api?.onBatchProgress?.(setProgress)
     const stopStage = api?.onStageProgress?.(setProgress)
-    return () => { stopBatch?.(); stopStage?.() }
+    const stopCaptureSort = api?.onCaptureSortProgress?.(({ requestId, done, total }) => {
+      setCaptureSort((current) => current?.requestId === requestId ? { requestId, done, total } : current)
+    })
+    return () => { stopBatch?.(); stopStage?.(); stopCaptureSort?.() }
   }, [api])
   const { path, photos, index, groups, selection, mode, batch, pinnedPhotoId, activePane, leftFallbackId } = workspace
   const current = photos[index] ?? null
@@ -94,6 +81,19 @@ export function useWorkspace(api, defaults) {
   const previousScope = findScopePage(photos, batch, -1)
   const target = mode === 'batch' ? batchFocus : pinnedPhotoId && activePane === 'left' ? previous : current
   const deleting = Boolean(working) || undoing
+  const { manager, openManager, closeManager, restore, clearRecent, syncFavorites, openFavoritesFolder } = useManagedViews({
+    api, activePath, refreshLock, setWorkspace, setReady, showCounts, notify, exclusive, refreshProjection, indicateUndo,
+  })
+  const star = useStarCulling({
+    api, view, setWorkspace, activePath, positions, viewOptions, viewOptionsCurrent, pendingView,
+    target, batchPhotos, batchEnd, nextScope, busy: changingView || deleting || opening || refreshing, manager,
+    changeView, showView, showCounts, runStarTask, notify,
+  })
+  const { fileOperationsBlocked, showRatingState } = star
+  const { stage, stageBusy, stageRequest, stageCurrent, showStage, stageOperation, commitStaged, recoverStage } = useStaging({
+    api, path, activePath, view, setWorkspace, setProgress, showCounts, notify, exclusive,
+    fileOperationsBlocked, preferences, setPreferences,
+  })
   const readyPair = activePane === 'left' && pinnedPhotoId ? readyReference === pinnedPhotoId : ready?.id === current?.id && ready?.selection === selection
   const canOperate = Boolean(target && (mode === 'batch' || readyPair) && !opening && !refreshing && !deleting)
   const markPreviewReady = useCallback((id) => {
@@ -105,10 +105,10 @@ export function useWorkspace(api, defaults) {
     [path, mode, photos, index, batch.start, batch.size, batch.number, batchFocus])
   const progressIndex = mode === 'batch' ? Math.max(0, batchStart + 1) : photos.length ? index + 1 : 0
   // Comparing the serialized anchors keeps badges, draft toggles, and undo labels off the IPC path.
-  const savedPosition = path && !manager && !opening && (photos.length || !counts.total) ? JSON.stringify({
+  const savedPosition = path && !manager && !opening && !changingView && (photos.length || !counts.total) ? JSON.stringify({
     ...position, progress: { ...counts, index: progressIndex, total: photos.length },
   }) : ''
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!savedPosition || !api?.rememberPosition) return
     const request = ++positionRequest.current
     void api.rememberPosition(JSON.parse(savedPosition)).then((folders) => {
@@ -205,76 +205,70 @@ export function useWorkspace(api, defaults) {
     })
   }
 
-  function showStage(next) {
-    const normalized = { ...EMPTY_STAGE, ...next }
-    stageCurrent.current = normalized
-    setStage(normalized)
-  }
-
   function showView(next) {
     const normalized = { ...DEFAULT_VIEW, ...next }
     viewOptionsCurrent.current = normalized
     setViewOptions(normalized)
   }
 
-  useEffect(() => api?.onStageSettled?.((result) => {
-    if (result.folder !== activePath.current) return
-    stageRequest.current++
-    showStage(result.stage)
-    showCounts(result)
-    setProgress(null)
-    if (Array.isArray(result.photos)) setWorkspace((state) => replacePhotos(state, result.photos))
-    else if (result.removed || result.favorites) setWorkspace((state) => mergePhotos(state, {
-      removed: result.removed, favorites: result.favorites,
-    }))
-    if (result.failed?.length) notify('部分暂存操作需检查。' + describeFailures(result.failed), 'error')
-    if (result.warnings?.length) notify(result.warnings.join(' · '), 'error')
-  }), [api])
-
   async function changeView(patch, silent = false) {
     const source = activePath.current
-    if (!api?.setView || !source) return
+    if (!api?.setView || !source || (!silent && (openLock.current || workLock.current || undoLock.current))) return false
+    if (fileOperationsBlocked() && (workLock.current || undoLock.current)) return false
     const request = ++viewRequest.current
     const previousView = viewOptionsCurrent.current
-    const desired = { ...previousView, ...patch }
-    if (!silent) showView(desired)
+    const desired = { ...(pendingView.current ?? previousView), ...patch }
+    const readCaptureTimes = !silent && desired.sort === 'capturedAt'
+    pendingView.current = desired
+    setChangingView(true)
+    setCaptureSort(readCaptureTimes ? { requestId: request, done: 0, total: 0 } : null)
+    if (!silent) setViewOptions(desired)
+    if (readCaptureTimes && previousView.sort !== 'capturedAt') {
+      const initialOrder = { sort: 'name', direction: desired.direction }
+      setWorkspace((state) => replacePhotos(state, state.photos.toSorted((left, right) => compareViewPhotos(left, right, initialOrder))))
+    }
     try {
-      const result = await api.setView(desired)
-      if (request !== viewRequest.current || source !== activePath.current) return
-      if (result?.photos) setWorkspace((state) => replacePhotos(state, result.photos))
+      const result = await api.setView(readCaptureTimes ? { ...desired, sortRequestId: request } : desired)
+      if (request !== viewRequest.current || source !== activePath.current) return false
+      const nextView = { ...desired, ...result?.view }
+      const previousKey = workspacePositionKey(source, previousView)
+      if (previousKey !== workspacePositionKey(source, nextView)) {
+        positions.current.set(previousKey, rememberPosition(view.current))
+        if (nextView.workspace === 'stars') closeManager()
+      }
+      if (result?.photos) {
+        const referenceId = view.current.pinnedPhotoId || view.current.leftFallbackId
+        if (referenceId && view.current.photos.find((photo) => photo.id === referenceId)?.url !==
+            result.photos.find((photo) => photo.id === referenceId)?.url) setReadyReference(null)
+        setWorkspace((state) => projectWorkspaceView(state, result.photos, previousView, nextView, positions.current))
+      }
       showCounts(result)
-      showView(result?.view ?? desired)
+      showRatingState(result)
+      showView(nextView)
+      return true
     } catch (error) {
       if (!silent && request === viewRequest.current) {
         showView(previousView)
+        if (readCaptureTimes && previousView.sort !== 'capturedAt') {
+          setWorkspace((state) => replacePhotos(state, state.photos.toSorted((left, right) => compareViewPhotos(left, right, previousView))))
+        }
         notify('排序或筛选失败。' + errorMessage(error), 'error')
+      }
+      return false
+    } finally {
+      if (request === viewRequest.current) {
+        pendingView.current = null
+        setChangingView(false)
+        setCaptureSort(null)
+        if (silent) setViewOptions(viewOptionsCurrent.current)
       }
     }
   }
 
   function refreshProjection() {
+    if (fileOperationsBlocked()) return
     const { sort, direction, filter } = viewOptionsCurrent.current
     if (activePath.current === path && (sort !== 'name' || direction !== 'asc' || filter !== 'all' || preferences.hideProcessed)) void changeView({}, true)
-  }
-
-  async function stageOperation(request) {
-    const folder = activePath.current
-    const token = ++stageRequest.current
-    showStage(predictStageChange(stageCurrent.current, request, view.current.photos))
-    try {
-      const result = await api.stageChange(request)
-      if (token === stageRequest.current && folder === activePath.current) showStage(result)
-      return true
-    } catch (error) {
-      if (token === stageRequest.current && folder === activePath.current) {
-        try {
-          const result = await api.getStaging()
-          if (token === stageRequest.current && folder === activePath.current) showStage(result)
-        } catch { /* Keep the optimistic summary until the next operation resynchronizes it. */ }
-      }
-      notify('暂存失败。' + errorMessage(error), 'error')
-      return false
-    }
   }
 
   function indicateUndo(action, photo) {
@@ -290,43 +284,6 @@ export function useWorkspace(api, defaults) {
       if (request === undoRequest.current && activePath.current === source) setUndo(next && Object.hasOwn(next, 'undo') ? next.undo : next ?? null)
     } catch {
       if (request === undoRequest.current && activePath.current === source) setUndo((value) => value?.pending ? null : value)
-    }
-  }
-
-  function closeManager() {
-    managerRequest.current++
-    setManager(null)
-  }
-
-  async function openManager(kind, source = activePath.current, retry = false) {
-    if (!api || !source) return
-    if (refreshLock.current) return
-    setWorkspace((state) => state.pinnedPhotoId ? { ...state, ...EMPTY_REFERENCE } : state)
-    const request = ++managerRequest.current
-    setReady(null)
-    setManager((state) => ({
-      kind, sourcePath: source, loading: true,
-      entries: state?.kind === kind && state.sourcePath === source ? state.entries : [],
-      folderPath: state?.kind === kind && state.sourcePath === source ? state.folderPath : null,
-    }))
-    try {
-      const entries = kind === 'recent' ? await api.listRecent() : await api.listFavorites({ retry })
-      if (request !== managerRequest.current || activePath.current !== source) return
-      showCounts(entries)
-      setManager({
-        kind, sourcePath: source, loading: false, folderPath: entries.path, entries: entries.entries ?? [],
-        pendingCount: entries.pending?.length ?? 0, exists: entries.exists,
-      })
-      if (retry) {
-        const synchronized = new Set(entries.entries?.filter((entry) => entry.available !== false).map((entry) => entry.originalPath))
-        setWorkspace((state) => state.path === source ? { ...state, photos: state.photos.map((photo) => synchronized.has(photo.path)
-          ? { ...photo, favorite: true, favoritePending: false } : photo) } : state)
-      }
-      if (entries.warnings?.length) notify(entries.warnings.join('；'), 'error')
-    } catch (error) {
-      if (request === managerRequest.current && activePath.current === source) {
-        setManager((state) => ({ ...state, loading: false, error: errorMessage(error) }))
-      }
     }
   }
 
@@ -351,24 +308,29 @@ export function useWorkspace(api, defaults) {
         return false
       }
       const { path: openedPath, photos: openedPhotos } = opened
-      if (before.path) positions.current.set(before.path, rememberPosition(before))
+      if (before.path) positions.current.set(workspacePositionKey(before.path, viewOptionsCurrent.current), rememberPosition(before))
       if (origin === 'group' && before.path && before.path !== openedPath) setHistory((stack) => [...stack, before.path])
       if (origin === 'choose') setHistory([])
       if (origin === 'return') setHistory((stack) => stack.slice(0, -1))
 
-      const livePosition = positions.current.get(openedPath)
+      const openedView = { ...DEFAULT_VIEW, ...opened.view }
+      const livePosition = positions.current.get(workspacePositionKey(openedPath, openedView))
       const position = livePosition ? reopenPosition(openedPhotos, livePosition, forceMode) : resumePosition(openedPhotos, opened.resume, forceMode)
       const selected = opened.selectedPath ? openedPhotos.findIndex((photo) => photo.path === opened.selectedPath ||
         photo.companions?.some((file) => file.path === opened.selectedPath)) : -1
       if (selected >= 0) position.index = selected
       activePath.current = openedPath
       viewRequest.current++
+      pendingView.current = null
+      setChangingView(false)
+      setCaptureSort(null)
       stageRequest.current++
       positionRequest.current++
       if (Array.isArray(opened.recentFolders)) setRecentFolders(opened.recentFolders)
       setCounts({ total: opened.totalCount ?? openedPhotos.length, deleted: opened.deletedCount ?? 0,
         favorite: opened.favoriteCount ?? openedPhotos.filter((photo) => photo.favorite).length })
-      showView(opened.view)
+      showView(openedView)
+      showRatingState(opened, true)
       showStage(opened.staging)
       if (opened.preferences) setPreferences({ ...DEFAULT_PREFERENCES, ...opened.preferences })
       setWorkspace((state) => ({
@@ -426,11 +388,14 @@ export function useWorkspace(api, defaults) {
       const refreshed = await api.refreshFolder()
       if (!refreshed?.photos || activePath.current !== source) return false
       if (projection === viewRequest.current) {
-        setWorkspace((state) => replacePhotos(state, refreshed.photos))
+        const previousView = viewOptionsCurrent.current
+        const nextView = { ...previousView, ...refreshed.view }
+        setWorkspace((state) => projectWorkspaceView(state, refreshed.photos, previousView, nextView, positions.current))
         if (refreshed.view) showView(refreshed.view)
       } else void changeView({}, true)
       if (refreshed.staging && stageToken === stageRequest.current) showStage(refreshed.staging)
       showCounts(refreshed)
+      showRatingState(refreshed)
       if (!automatic) notify('目录已刷新。', 'success')
       if (refreshed.warnings?.length) notify(refreshed.warnings.join('；'), 'error')
       return true
@@ -543,9 +508,10 @@ export function useWorkspace(api, defaults) {
   }
 
   function changeDraft(id, value) {
-    if (!api || !path || deleting || openLock.current || refreshLock.current) return
+    if (!api || !path || deleting || openLock.current || refreshLock.current || pendingView.current) return
     const photo = batchPhotos.find((item) => item.id === id)
     if (!photo) return
+    if (fileOperationsBlocked()) return star.toggleDraft(photo, value)
     const key = photoKey(photo)
     const previousDraft = batch.drafts[key]
     if (value === 'remove' && previousDraft === 'remove') return
@@ -563,8 +529,28 @@ export function useWorkspace(api, defaults) {
     }).finally(() => refreshUndo(path))
   }
 
+  async function runStarTask(label, task, undoAction = false) {
+    const source = activePath.current
+    if (!api || !source || manager || pendingView.current || openLock.current || refreshLock.current ||
+        workLock.current || undoLock.current || viewOptionsCurrent.current.workspace !== 'stars') return false
+    const lock = undoAction ? undoLock : workLock
+    lock.current = true
+    if (undoAction) setUndoing(true)
+    else setWorking(label)
+    try {
+      return await task(source) !== false
+    } catch (error) {
+      notify(label + '失败。' + errorMessage(error), 'error')
+      return false
+    } finally {
+      lock.current = false
+      if (undoAction) setUndoing(false)
+      else setWorking('')
+    }
+  }
+
   async function favoriteCurrent(id) {
-    if (!api || !canOperate || workLock.current || openLock.current || refreshLock.current) return
+    if (!api || !canOperate || fileOperationsBlocked() || workLock.current || openLock.current || refreshLock.current) return
     const photo = id ? batchPhotos.find((item) => item.id === id) : target
     if (!photo) return
     if (preferences.commitMode === 'staged' && api.stageChange) {
@@ -588,7 +574,7 @@ export function useWorkspace(api, defaults) {
   }
 
   async function groupCurrent(shortcut, stay = false) {
-    if (!api || !canOperate || workLock.current || openLock.current || refreshLock.current) return
+    if (!api || !canOperate || fileOperationsBlocked() || workLock.current || openLock.current || refreshLock.current) return
     const folderName = groups.bindings[shortcut]
     if (!folderName) {
       notify('请先在分组栏设置这个快捷键对应的文件夹。')
@@ -670,7 +656,7 @@ export function useWorkspace(api, defaults) {
   }
 
   async function deleteCurrent(left = false) {
-    if (mode !== 'pair' || manager || opening || refreshing || deleting) return
+    if (fileOperationsBlocked() || mode !== 'pair' || manager || opening || refreshing || deleting) return
     if (left ? !previous || readyReference !== previous.id : !canOperate) return
     const photo = left ? previous : target
     if (preferences.commitMode === 'staged' && api.stageChange) {
@@ -700,6 +686,7 @@ export function useWorkspace(api, defaults) {
   }
 
   async function commit(action, onlyId) {
+    if (fileOperationsBlocked()) return action === 'move' ? star.controls.confirmStarBatch(onlyId) : undefined
     if (mode !== 'batch' || manager || opening || refreshing || deleting || workLock.current) return
     const keepIds = batchPhotos.filter((photo) => onlyId ? photo.id === onlyId : batch.drafts[photoKey(photo)] === 'keep').map((photo) => photo.id)
     if (!keepIds.length) return
@@ -761,73 +748,8 @@ export function useWorkspace(api, defaults) {
     })
   }
 
-  async function restore(ids) {
-    await exclusive('恢复照片', async () => {
-      indicateUndo('恢复照片')
-      const result = await api.restoreRecent({ ids })
-      showCounts(result)
-      const restored = result.restored ?? []
-      setWorkspace((state) => state.path === path ? mergePhotos(state, { restored: restored.map((entry) => entry.photo).filter(Boolean) }) : state)
-      if (restored.length) notify('已恢复：' + restored.map((entry) => entry.name || entry.photo?.name).join('、'), 'success')
-      if (result.failed?.length) notify('部分照片未恢复：' + describeFailures(result.failed), 'error')
-      refreshProjection()
-      await openManager('recent', path)
-    })
-  }
-
-  async function clearRecent() {
-    await exclusive('清空最近删除', async () => {
-      const result = await api.clearRecent()
-      showCounts(result)
-      const retained = Array.isArray(result.retained) ? result.retained.length : Number(result.retained ?? 0)
-      const cleared = Array.isArray(result.cleared) ? result.cleared.length : Number(result.cleared ?? 0)
-      notify('已回收 ' + cleared + ' 张照片' + (retained ? '，目录中保留 ' + retained + ' 个文件或项目。' : '。'), 'success')
-      if (result.failed?.length) notify('部分照片未回收：' + describeFailures(result.failed), 'error')
-      await openManager('recent', path)
-    })
-  }
-
-  async function commitStaged() {
-    if (!api?.commitStaging || !stageCurrent.current.items.length) return
-    await exclusive('提交暂存', async () => {
-      stageRequest.current++
-      try {
-        const result = await api.commitStaging()
-        showCounts(result)
-        showStage(result.stage)
-        setWorkspace((state) => {
-          if (state.path !== path) return state
-          if (Array.isArray(result.photos)) return replacePhotos(state, result.photos)
-          return mergePhotos(state, { removed: result.removed, favorites: result.favorites })
-        })
-        const changed = (result.removed?.length ?? 0) + (result.favorites?.length ?? 0) + (result.copies?.length ?? 0)
-        if (changed) notify(`已提交 ${changed} 项变更。`, 'success')
-        if (result.failed?.length) notify('部分暂存操作需检查。' + describeFailures(result.failed), 'error')
-      } finally {
-        setProgress(null)
-      }
-    })
-  }
-
-  async function recoverStage(restore) {
-    if (!api || stageBusy) return
-    setStageBusy(true)
-    stageRequest.current++
-    try {
-      const result = await (restore ? api.restoreStaging() : api.clearStaging())
-      showStage(result)
-      if (restore && preferences.commitMode !== 'staged') {
-        const next = await api.savePreferences({ commitMode: 'staged' })
-        setPreferences({ ...DEFAULT_PREFERENCES, ...next })
-      }
-    } catch (error) {
-      notify((restore ? '恢复' : '清空') + '暂存失败。' + errorMessage(error), 'error')
-    } finally {
-      setStageBusy(false)
-    }
-  }
-
   async function undoLast() {
+    if (fileOperationsBlocked()) return star.undoRating()
     const undoStage = preferences.commitMode === 'staged' && stageCurrent.current.canUndo && api?.undoStaging
     if (!api || !path || (!undo && !undoStage) || undoLock.current || openLock.current || refreshLock.current) return
     undoLock.current = true
@@ -907,6 +829,7 @@ export function useWorkspace(api, defaults) {
   }
 
   function toggleStaging() {
+    if (fileOperationsBlocked()) return
     const commitMode = preferences.commitMode === 'staged' ? 'immediate' : 'staged'
     void savePreferences({ commitMode }).catch((error) => notify(errorMessage(error), 'error'))
   }
@@ -922,18 +845,19 @@ export function useWorkspace(api, defaults) {
   }
 
   const stageUndo = preferences.commitMode === 'staged' && stage.canUndo
-  const displayedUndo = stageUndo ? { label: '撤销上一次暂存操作', pending: false } : undo
+  const displayedUndo = star.controls.starMode ? null : stageUndo ? { label: '撤销上一次暂存操作', pending: false } : undo
 
   return {
     path, photos, current, previous, target, groups, index, selection, mode, batch, batchPhotos, batchFocus, progress,
     pinnedPhotoId, activePane, leftFallbackId, pinReference, promoteCandidate, activatePane, preferences, viewOptions, stage, stageBusy,
+    ...star.controls,
     batchDrafts: Object.fromEntries(batchPhotos.map((photo) => [photo.id, batch.drafts[photoKey(photo)]])),
     nextBatchPhotos: batch.scopeKeys ? nextScope?.photos ?? [] : batchEnd < 0 ? [] : photos.slice(batchEnd + 1, batchEnd + 1 + batch.size),
     canPreviousBatch: batch.scopeKeys ? Boolean(previousScope) : batchStart > 0,
     canNextBatch: batch.scopeKeys ? Boolean(nextScope) : batchEnd >= 0 && batchEnd + 1 < photos.length,
     canNavigatePrevious: candidateIndex(photos, index, -1, pinnedPhotoId) !== index,
     canNavigateNext: candidateIndex(photos, index, 1, pinnedPhotoId) !== index,
-    opening, refreshing, deleting, working, undo: displayedUndo, undoing, manager, canOperate, notices, dismissNotice, shortcuts,
+    opening, refreshing, deleting, working, captureSort, undo: displayedUndo, undoing, manager, canOperate, notices, dismissNotice, shortcuts,
     recentFolders, counts, progressIndex, refreshFolder, removeRecentFolder,
     hasBackFolder: history.length > 0, setMode, navigate, jumpTo,
     openSource: () => open(() => api.chooseFolder(), 'choose'),
@@ -942,18 +866,16 @@ export function useWorkspace(api, defaults) {
     openGroup: (shortcut) => open(() => api.openGroup(shortcut), 'group', 'batch'),
     backFolder: () => open(() => api.reopenFolder(history.at(-1)), 'return'),
     browseBatch, setBatchSize, focusBatch, changeDraft, commit, openBurst, leaveBurst,
-    favoriteCurrent, groupCurrent, deleteCurrent, undoLast, restore, clearRecent,
+    favoriteCurrent, groupCurrent, deleteCurrent, undoLast,
+    restore: (ids) => fileOperationsBlocked() ? undefined : restore(ids),
+    clearRecent: () => fileOperationsBlocked() ? undefined : clearRecent(),
     showPhotoContextMenu: async (photo) => {
-      if (!photo || !api?.showPhotoContextMenu) return
+      if (!photo || fileOperationsBlocked() || !api?.showPhotoContextMenu) return
       try { await api.showPhotoContextMenu(photo.id) }
       catch (error) { notify('无法打开照片菜单。' + errorMessage(error), 'error') }
     },
-    openManager: (kind) => openManager(kind), closeManager,
-    syncFavorites: () => openManager('favorites', path, true),
-    openFavoritesFolder: async () => {
-      try { await api.openManagedDirectory('favorites') }
-      catch (error) { notify('无法打开收藏文件夹。' + errorMessage(error), 'error') }
-    },
+    openManager: (kind) => fileOperationsBlocked() ? undefined : openManager(kind), closeManager,
+    syncFavorites, openFavoritesFolder,
     saveShortcuts, saveGroups, chooseOutputFolder: () => api.chooseOutputFolder(),
     markPreviewReady, markReferenceReady, changeView, savePreferences, toggleStaging, commitStaged, recoverStage, exportXmp,
     canExportXmp: typeof api?.exportXmp === 'function',

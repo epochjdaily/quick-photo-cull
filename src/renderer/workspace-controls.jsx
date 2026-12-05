@@ -74,7 +74,7 @@ export function Toolbar({ workspace, zoom, openFolder, openRecent, fit, actual, 
           <Toolbutton icon="left" text="上一张" shortcut={shortcuts.previous} onClick={() => navigate(-1)} disabled={opening || deleting || !workspace.canNavigatePrevious} />
           <Toolbutton icon="right" text="下一张" shortcut={shortcuts.next} onClick={() => navigate(1)} disabled={opening || deleting || !workspace.canNavigateNext} />
         </>}
-        {(pair || batch) && <>
+        {(pair || batch) && !workspace.starMode && <>
           <Toolbutton icon="star" text={target?.favorite ? '取消收藏' : '收藏'} shortcut={shortcuts.favorite} onClick={() => workspace.favoriteCurrent()}
             disabled={!canOperate} pressed={Boolean(target?.favorite)} />
           <Toolbutton icon="trash" text={pair ? '删除' : '标记待移走'} shortcut={shortcuts.delete}
@@ -94,26 +94,31 @@ export function Toolbar({ workspace, zoom, openFolder, openRecent, fit, actual, 
   )
 }
 
-export function WorkflowBar({ workspace, back, groupsOpen, toggleGroups, showPreferences }) {
-  const { path, mode, manager, opening, deleting, undo, undoing, shortcuts } = workspace
-  const blocked = opening || deleting || !path
+export function WorkflowBar({ workspace, back, groupsOpen, toggleGroups, showPreferences, showOriginalExport }) {
+  const { path, mode, manager, opening, deleting, undo, undoing, shortcuts, starMode, starBusy, canUndoRating } = workspace
+  const blocked = opening || deleting || starBusy || !path
   const undoKey = formatShortcut(shortcuts.undo, platform)
   return <div className="workflow-bar" aria-label="选片模式和文件管理">
     <div className="workflow-modes" role="group" aria-label="选片模式">
       {workspace.hasBackFolder && <button type="button" className="button" onClick={back} disabled={blocked}><Icon name="left" size={16} />返回源目录</button>}
-      <button type="button" className="button" aria-pressed={!manager && mode === 'pair'} onClick={() => workspace.setMode('pair')} disabled={blocked}>双图初筛</button>
+      {path && !manager && <button type="button" className="button button--primary" aria-pressed={starMode}
+        onClick={() => workspace.setStarMode(!starMode)} disabled={blocked}>{starMode ? '返回文件管理' : '星级选片'}</button>}
+      <button type="button" className="button" aria-pressed={!manager && mode === 'pair'} onClick={() => workspace.setMode('pair')} disabled={blocked}>{starMode ? '双图对比' : '双图初筛'}</button>
       <button type="button" className="button" aria-pressed={!manager && mode === 'batch'} onClick={() => workspace.setMode('batch')} disabled={blocked}>多图精选</button>
       {!manager && mode === 'batch' && workspace.batch.scopeKeys && <button type="button" className="button" onClick={workspace.leaveBurst} disabled={blocked}>退出连拍组</button>}
-      {!manager && mode === 'batch' && <button type="button" className="button" aria-expanded={groupsOpen} onClick={toggleGroups} disabled={blocked}>分组面板</button>}
+      {!starMode && !manager && mode === 'batch' && <button type="button" className="button" aria-expanded={groupsOpen} onClick={toggleGroups} disabled={blocked}>分组面板</button>}
     </div>
     <div className="workflow-management">
-      <button type="button" className="button" aria-pressed={manager?.kind === 'recent'} onClick={() => workspace.openManager('recent')} disabled={blocked}>最近删除</button>
-      <button type="button" className="button" aria-pressed={manager?.kind === 'favorites'} onClick={() => workspace.openManager('favorites')} disabled={blocked}>收藏文件夹</button>
+      {starMode ? (showOriginalExport && <button type="button" className="button" onClick={showOriginalExport} disabled={blocked}>导出原图</button>) : <>
+        <button type="button" className="button" aria-pressed={manager?.kind === 'recent'} onClick={() => workspace.openManager('recent')} disabled={blocked}>最近删除</button>
+        <button type="button" className="button" aria-pressed={manager?.kind === 'favorites'} onClick={() => workspace.openManager('favorites')} disabled={blocked}>收藏文件夹</button>
+      </>}
       <button type="button" className="button workflow-undo" onClick={workspace.undoLast}
-        disabled={!undo || undoing || opening || manager?.kind === 'favorites'} title={undo?.label ? undo.label + ' · ' + undoKey : undoKey}>
+        disabled={starMode ? !canUndoRating || blocked : !undo || undoing || opening || manager?.kind === 'favorites'}
+        title={!starMode && undo?.label ? undo.label + ' · ' + undoKey : undoKey}>
         撤销{undoKey && <kbd aria-hidden="true">{undoKey}</kbd>}
       </button>
-      {undo && <span className="workflow-undo-label" title={undo.label}>{undo.pending ? '处理中 · ' : ''}{undo.label}</span>}
+      {!starMode && undo && <span className="workflow-undo-label" title={undo.label}>{undo.pending ? '处理中 · ' : ''}{undo.label}</span>}
       <button type="button" className="button" onClick={showPreferences} disabled={opening || deleting}><Icon name="settings" size={15} />选片设置</button>
     </div>
   </div>
@@ -187,11 +192,13 @@ export function GroupPanel({ workspace, configure, openGroup, onClose }) {
 
 function Thumbnail({ photo, onClick, onPhotoContextMenu, disabled, burst }) {
   const [status, setStatus] = useState('loading')
-  const favorite = photo.stage?.favorite ?? photo.favorite
+  const name = photo.previewName ?? photo.name
+  const favorite = !photo.starMode && (photo.stage?.favorite ?? photo.favorite)
   const rawPair = Boolean(photo.companions?.length)
+  const rating = photo.starMode && photo.rating ? `${photo.rating}★` : ''
   return (
     <button type="button" className={`thumbnail${burst?.boundary ? ' thumbnail--burst-start' : ''}`} disabled={disabled} onClick={() => onClick(photo.id)}
-      aria-label={`跳至 ${photo.name}`} title={photo.name} onContextMenu={(event) => {
+      aria-label={`跳至 ${name}`} title={name} onContextMenu={(event) => {
         if (!onPhotoContextMenu) return
         event.preventDefault()
         void onPhotoContextMenu(photo)
@@ -204,10 +211,11 @@ function Thumbnail({ photo, onClick, onPhotoContextMenu, disabled, burst }) {
         {status === 'loading' && <span className="busy-spinner" aria-hidden="true" />}
         {status === 'failed' && <Icon name="warning" size={26} />}
       </div>
-      <span className="thumbnail-name">{photo.name}</span>
-      {(photo.groups?.length || photo.stage?.markedDelete || favorite || rawPair) ? <span className="thumbnail-badges">
+      <span className="thumbnail-name">{name}</span>
+      {(photo.groups?.length || photo.stage?.markedDelete || favorite || rawPair || rating) ? <span className="thumbnail-badges">
         {favorite && <span className="thumbnail-badge thumbnail-badge--star" title="已收藏"><Icon name="star" size={13} filled /></span>}
-        {rawPair && <span className="thumbnail-badge">RAW+JPG</span>}
+        {rating && <span className="thumbnail-badge thumbnail-badge--star">{rating}</span>}
+        {rawPair && <span className="thumbnail-badge">{photo.formatLabel ?? photo.format}</span>}
         {photo.stage?.markedDelete && <span className="thumbnail-badge thumbnail-badge--staged">待移走</span>}
         {photo.groups?.slice(0, 3).map((shortcut) => <span key={shortcut} className="thumbnail-badge" title={`已归类 ${formatShortcut(shortcut, platform)}`}>
           {formatShortcut(shortcut, platform)}</span>)}
@@ -226,7 +234,7 @@ export function ThumbnailRail({ photos, index, disabled, onSelect, onPhotoContex
     <aside className="side-panel thumbnail-panel" aria-label="后续照片">
       <header className="side-heading"><h2>后续照片</h2></header>
       <div className="thumbnail-list" ref={list}>
-        {upcoming.map((photo) => <Thumbnail key={`${photo.id}:${photo.modifiedAt ?? ''}`} photo={decorate(photo)} disabled={disabled} onClick={onSelect}
+        {upcoming.map((photo) => <Thumbnail key={`${photo.id}:${photo.thumbnailUrl ?? ''}:${photo.modifiedAt ?? ''}`} photo={decorate(photo)} disabled={disabled} onClick={onSelect}
           onPhotoContextMenu={onPhotoContextMenu} burst={burstMarks[photo.id]} />)}
         {photos.length > 0 && upcoming.length === 0 && <p className="thumbnail-empty">已到最后一张</p>}
       </div>
@@ -235,23 +243,25 @@ export function ThumbnailRail({ photos, index, disabled, onSelect, onPhotoContex
 }
 
 export function StatusBar({ workspace }) {
-  const { path, target, shortcuts, working, refreshing, groups, getCopyStatus, mode, batch, manager, counts, preferences, progressIndex } = workspace
-  const applied = target ? Object.keys(groups.bindings).filter((shortcut) => ['copied', 'exists'].includes(getCopyStatus(shortcut))) : []
+  const { path, target, shortcuts, working, refreshing, captureSort, groups, getCopyStatus, mode, batch, manager, counts, preferences, progressIndex } = workspace
+  const applied = target && !workspace.starMode ? Object.keys(groups.bindings).filter((shortcut) => ['copied', 'exists'].includes(getCopyStatus(shortcut))) : []
   const appliedNames = applied.map((shortcut) => groups.bindings[shortcut]).join('、')
   const helpKey = shortcutAlias('help', shortcuts, groups, manager?.kind ?? mode) === 'Shift+/' ? '?' : formatShortcut(shortcuts.help, platform)
-  const hints = manager ? manager.kind === 'recent' ? [[shortcuts.undo, '撤销']] : [] : mode === 'batch'
+  const hints = workspace.starMode ? [['0–3', '评级'], [shortcuts.undo, '撤销']] : manager ? manager.kind === 'recent' ? [[shortcuts.undo, '撤销']] : [] : mode === 'batch'
     ? [[shortcuts.batchSelect, '勾选'], [shortcuts.batchKeepOnly, '直选／双击']]
     : [[shortcuts.pairZoom, '100%'], [shortcuts.pin, '锁左图'], [shortcuts.deleteLeft, '删左图']]
   return (
     <footer className="status-bar">
       <div className="status-details" aria-live="polite">
-        {path ? <span className="status-progress" title={`当前列表进度 · 源文件夹共 ${counts.total} 张`}>{progressIndex} / {workspace.photos.length} · 已删 {counts.deleted} · 收藏 {counts.favorite}</span>
+        {path ? <span className="status-progress" title={`当前列表进度 · 源文件夹共 ${counts.total} 张`}>{progressIndex} / {workspace.photos.length}
+          {workspace.starMode ? ` · 定稿 ${workspace.starCounts?.three ?? 0} 张` : ` · 已删 ${counts.deleted} · 收藏 ${counts.favorite}`}</span>
           : <span>未打开文件夹</span>}
         {path && mode === 'batch' && !manager && <span className="status-detail">第 {batch.number} 组</span>}
-        {path && !manager && target && <span className="status-detail status-detail--target" title={target.name}>
-          {mode === 'batch' ? '焦点' : workspace.activePane === 'left' ? '左图' : '右图'} · {target.name}</span>}
+        {path && !manager && target && <span className="status-detail status-detail--target" title={target.previewName ?? target.name}>
+          {mode === 'batch' ? '焦点' : workspace.activePane === 'left' ? '左图' : '右图'} · {target.previewName ?? target.name}</span>}
         {appliedNames && <span className="status-detail status-detail--groups" title={appliedNames}>已归类 {appliedNames}</span>}
         {(working || refreshing) && <span className="status-detail status-detail--working"><span className="busy-spinner" aria-hidden="true" />正在{working || '刷新目录'}…</span>}
+        {captureSort && <span className="status-detail status-detail--working"><span className="busy-spinner" aria-hidden="true" />正在读取拍摄时间{captureSort.total ? ` ${captureSort.done} / ${captureSort.total}` : '…'}</span>}
       </div>
       {path && preferences.showContextHints && <div className="shortcut-hints" aria-label="常用快捷键">
         {hints.map(([key, label]) => <span key={label}><kbd>{formatShortcut(key, platform)}</kbd><span>{label}</span></span>)}
@@ -264,7 +274,7 @@ export function StatusBar({ workspace }) {
 export function ViewControls({ workspace, info, clipping, toggleInfo, toggleClipping, openBurst, focusComparison, rotate }) {
   const { viewOptions, shortcuts, preferences, manager, path, mode, previous, pinnedPhotoId, opening, refreshing, deleting, target } = workspace
   if (!path || manager) return null
-  const blocked = opening || refreshing || deleting
+  const blocked = opening || refreshing || deleting || workspace.starBusy
   const pair = mode === 'pair'
   return <div className="view-controls" aria-label="浏览与选片辅助">
     <div className="view-controls__section">
@@ -275,14 +285,19 @@ export function ViewControls({ workspace, info, clipping, toggleInfo, toggleClip
       <button type="button" className="button" disabled={blocked} aria-label="切换排序方向" title={viewOptions.direction === 'desc' ? '当前降序' : '当前升序'}
         onClick={() => void workspace.changeView({ direction: viewOptions.direction === 'desc' ? 'asc' : 'desc' })}>
         {viewOptions.direction === 'desc' ? '降序' : '升序'}</button>
-      <label><span>筛选</span><select aria-label="筛选照片" value={viewOptions.filter} disabled={blocked}
+      {workspace.starMode ? <label><span>格式</span><select aria-label="照片格式" value={viewOptions.format ?? 'all'} disabled={blocked}
+        onChange={(event) => void workspace.changeView({ format: event.target.value })}>
+        <option value="all">全部格式 · {workspace.formatCounts?.all ?? 0} 张</option>
+        <option value="raw">仅 RAW · {workspace.formatCounts?.raw ?? 0} 张</option>
+        <option value="jpg">仅 JPG · {workspace.formatCounts?.jpg ?? 0} 张</option>
+      </select></label> : <><label><span>筛选</span><select aria-label="筛选照片" value={viewOptions.filter} disabled={blocked}
         onChange={(event) => void workspace.changeView({ filter: event.target.value })}>
         <option value="all">全部</option><option value="unprocessed">未处理</option><option value="favorite">已收藏</option><option value="grouped">已分组</option>
       </select></label>
       <button type="button" className="button" aria-pressed={Boolean(preferences.hideProcessed)} disabled={blocked}
         title="在全部和未处理筛选中隐藏已归类或已收藏的照片"
         onClick={() => void workspace.savePreferences({ hideProcessed: !preferences.hideProcessed }).catch((error) => workspace.toast(error.message, 'error'))}>
-        隐藏已归类/已收藏</button>
+        隐藏已归类/已收藏</button></>}
     </div>
     <div className="view-controls__section">
       {pair && <button type="button" className="button" aria-pressed={Boolean(pinnedPhotoId)} disabled={blocked || !previous}
@@ -299,8 +314,10 @@ export function ViewControls({ workspace, info, clipping, toggleInfo, toggleClip
       <button type="button" className="button" aria-pressed={clipping} title={formatShortcut(shortcuts.clipping, platform)} onClick={toggleClipping}>高光／暗部</button>
       <button type="button" className="button" aria-pressed={preferences.sharpness} disabled={blocked}
         onClick={() => void workspace.savePreferences({ sharpness: !preferences.sharpness }).catch((error) => workspace.toast(error.message, 'error'))}>锐度参考</button>
-      {workspace.canExportXmp && <button type="button" className="button" disabled={blocked} onClick={workspace.exportXmp}>导出 XMP</button>}
-      <button type="button" className="button" aria-pressed={preferences.commitMode === 'staged'} disabled={blocked} onClick={workspace.toggleStaging}>暂存模式</button>
+      {!workspace.starMode && <>
+        {workspace.canExportXmp && <button type="button" className="button" disabled={blocked} onClick={workspace.exportXmp}>导出 XMP</button>}
+        <button type="button" className="button" aria-pressed={preferences.commitMode === 'staged'} disabled={blocked} onClick={workspace.toggleStaging}>暂存模式</button>
+      </>}
     </div>
   </div>
 }

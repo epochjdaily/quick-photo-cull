@@ -14,20 +14,69 @@ function subscribe(channel, callback) {
   return () => ipcRenderer.removeListener(`photos:${channel}`, listener);
 }
 
+const sendPosition = invoke('remember-position');
+let latestPosition;
+let queuedPosition;
+let positionTimer;
+let positionWrite = Promise.resolve();
+
+function flushPosition() {
+  clearTimeout(positionTimer);
+  const position = queuedPosition;
+  if (!position) return positionWrite;
+  queuedPosition = undefined;
+  const submitted = positionWrite.then(() => sendPosition(position.input));
+  positionWrite = submitted.catch(() => {});
+  void submitted.then((value) => {
+    if (latestPosition === position) latestPosition = undefined;
+    position.resolve(value);
+  }, position.reject);
+  return submitted;
+}
+
+function rememberPosition(input) {
+  clearTimeout(positionTimer);
+  queuedPosition?.resolve(undefined);
+  return new Promise((resolve, reject) => {
+    queuedPosition = { input, resolve, reject };
+    latestPosition = queuedPosition;
+    positionTimer = setTimeout(() => { void flushPosition().catch(() => {}); }, 300);
+  });
+}
+
+function changePositionScope(action) {
+  const change = invoke(action);
+  return async (input) => {
+    await flushPosition().catch(() => {});
+    return change(input);
+  };
+}
+
+// The main process already drains accepted writes and owns the final disk flush.
+ipcRenderer.on('photos:closing-position', (event) => {
+  const [port] = event.ports;
+  if (!port) return;
+  clearTimeout(positionTimer);
+  queuedPosition?.resolve(undefined);
+  queuedPosition = undefined;
+  port.postMessage(latestPosition?.input ?? null);
+  port.close();
+});
+
 const api = Object.freeze({
   getShortcuts: invoke('get-shortcuts'),
   saveShortcuts: invoke('save-shortcuts'),
-  chooseFolder: invoke('choose-folder'),
+  chooseFolder: changePositionScope('choose-folder'),
   listRecentFolders: invoke('list-recent-folders'),
-  openRecentFolder: invoke('open-recent-folder'),
+  openRecentFolder: changePositionScope('open-recent-folder'),
   removeRecentFolder: invoke('remove-recent-folder'),
-  rememberPosition: invoke('remember-position'),
+  rememberPosition,
   refreshFolder: invoke('refresh-folder'),
   onDirectoryChanged: (callback) => subscribe('directory-changed', callback),
-  reopenFolder: invoke('reopen-folder'),
-  openGroup: invoke('open-group'),
+  reopenFolder: changePositionScope('reopen-folder'),
+  openGroup: changePositionScope('open-group'),
   openDropped(file) {
-    return invoke('open-dropped')(webUtils.getPathForFile(file));
+    return changePositionScope('open-dropped')(webUtils.getPathForFile(file));
   },
   chooseOutputFolder: invoke('choose-output-folder'),
   saveGroups: invoke('save-groups'),
@@ -45,13 +94,17 @@ const api = Object.freeze({
   getUndo: invoke('get-undo'),
   undo: invoke('undo'),
   getMetadata: invoke('get-metadata'),
+  getEditorSource: invoke('get-editor-source'),
   revealPhoto: invoke('reveal-photo'),
   openPhotoExternally: invoke('open-photo-externally'),
   showPhotoContextMenu: invoke('show-photo-context-menu'),
   cancelPreview: (token) => ipcRenderer.send('photos:cancel-preview', token),
   getPreferences: invoke('get-preferences'),
   savePreferences: invoke('save-preferences'),
-  setView: invoke('set-view'),
+  setView: changePositionScope('set-view'),
+  onCaptureSortProgress: (callback) => subscribe('capture-sort-progress', callback),
+  ratePhotos: invoke('rate-photos'),
+  undoRating: invoke('undo-rating'),
   getStaging: invoke('get-staging'),
   restoreStaging: invoke('restore-staging'),
   clearStaging: invoke('clear-staging'),
@@ -61,7 +114,10 @@ const api = Object.freeze({
   onStageProgress: (callback) => subscribe('stage-progress', callback),
   onStageSettled: (callback) => subscribe('stage-settled', callback),
   exportXmp: invoke('export-xmp'),
+  previewOriginalExport: invoke('preview-original-export'),
+  exportOriginals: invoke('export-originals'),
+  cancelOriginalExport: invoke('cancel-original-export'),
+  onOriginalExportProgress: (callback) => subscribe('original-export-progress', callback),
 });
 
-contextBridge.exposeInMainWorld('photoCull', api);
 contextBridge.exposeInMainWorld('photos', api);

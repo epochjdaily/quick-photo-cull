@@ -94,6 +94,8 @@ async function decode(key, signal, priority) {
   }
 }
 
+// Keep the subscriber cancellation contract aligned with raw-preview.cjs. Only the last
+// active subscriber may abort shared work, and it removes the pending entry before aborting.
 export function acquirePreview(key, { signal, priority = 'auto' } = {}) {
   if (signal?.aborted) return Promise.reject(signal.reason)
   const cached = images.get(key)

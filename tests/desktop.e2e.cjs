@@ -55,7 +55,7 @@ async function startDesktop(profile, source, output) {
       // Avoid native pickers in automation while keeping all file operations real.
       dialog.showOpenDialog = async (_window, options) => ({
         canceled: false,
-        filePaths: [options.title.includes('输出') ? folders.output : folders.source],
+        filePaths: [/输出|导出/.test(options.title) ? folders.output : folders.source],
       });
     }, { source, output });
     const page = await application.firstWindow();
@@ -223,6 +223,8 @@ test('desktop culls, restores, groups, and compares a selected batch', { timeout
     await page.keyboard.press('c');
     await currentPhoto(page).getByText('已收藏', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
+    await page.keyboard.press('ArrowRight');
+    await currentPhoto(page).getByTitle('13.bmp', { exact: true }).waitFor();
     await application.close();
     application = undefined;
 
@@ -233,9 +235,9 @@ test('desktop culls, restores, groups, and compares a selected batch', { timeout
     const recent = reopened.page.locator('.start-guide').getByRole('button', { name: /^源照片 / });
     await recent.waitFor();
     await recent.click();
-    await verifyCurrent(reopened.page, '12.bmp');
+    await verifyCurrent(reopened.page, '13.bmp');
     const upcomingAfterRestart = reopened.page.getByRole('complementary', { name: '后续照片' });
-    for (let step = 0; step < 4; step += 1) await reopened.page.keyboard.press('ArrowLeft');
+    for (let step = 0; step < 5; step += 1) await reopened.page.keyboard.press('ArrowLeft');
     await verifyCurrent(reopened.page, '1.bmp');
     await upcomingAfterRestart.getByRole('button', { name: '跳至 2.bmp' }).click();
     await verifyCurrent(reopened.page, '2.bmp');
@@ -420,10 +422,20 @@ test('desktop opens a real drop and resumes staged culling with a pinned referen
     await assert.rejects(fs.stat(path.join(source, 'D.jpg')), { code: 'ENOENT' });
     const rawWithoutPreview = path.join(source, 'H.CR3');
     await fs.writeFile(rawWithoutPreview, Buffer.from('raw thumbnail test fixture'));
+    const rawDate = new Date('2026-12-01T00:00:00Z');
+    await fs.utimes(rawWithoutPreview, rawDate, rawDate);
     await dropPath(page, rawWithoutPreview);
     await currentPhoto(page).getByText(/内嵌 JPEG|内嵌预览/).waitFor();
     await waitFor(() => page.getByRole('button', { name: '删除', exact: true }).isEnabled(),
       'A RAW file without a preview could not be managed');
+    const latePhoto = path.join(source, '0.jpg');
+    await fs.writeFile(latePhoto, await sharp({ create: { width: 4, height: 4, channels: 3, background: '#343434' } })
+      .withExif({ IFD2: { DateTimeOriginal: '2026:11:30 15:34:00' } }).jpeg().toBuffer());
+    await dropPath(page, latePhoto);
+    await verifyCurrent(page, '0.jpg');
+    await page.getByRole('combobox', { name: '排序方式' }).selectOption('capturedAt');
+    await page.getByRole('region', { name: '上一张照片' }).getByRole('img', { name: 'G.jpg', exact: true }).waitFor();
+    await verifyCurrent(page, '0.jpg');
     assert.deepEqual(errors, []);
   } catch (failure) {
     const state = page ? await page.locator('body').innerText().catch(() => 'unavailable') : 'unavailable';
@@ -433,6 +445,167 @@ test('desktop opens a real drop and resumes staged culling with a pinned referen
       await application.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 2 }); });
       await application.close();
     }
+    await fs.rm(fixture, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});
+
+test('desktop shares RAW and JPEG stars through three rounds, undo, restart, and original export', { timeout: 100000 }, async () => {
+  const fixture = await fs.mkdtemp(path.join(projectRoot, '.desktop-test-stars-'));
+  assert.equal(path.dirname(fixture), projectRoot);
+  assert.match(path.basename(fixture), /^\.desktop-test-stars-/);
+  const source = path.join(fixture, 'source');
+  const output = path.join(fixture, 'output');
+  const profile = path.join(fixture, 'profile');
+  const errors = [];
+  let application;
+  let page;
+
+  async function openSource() {
+    ({ application, page } = await startDesktop(profile, source, output));
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.locator('.toolbar').getByRole('button', { name: '打开文件夹', exact: true }).click();
+  }
+
+  try {
+    await Promise.all([fs.mkdir(source), fs.mkdir(output), fs.mkdir(profile)]);
+    const files = { 'A.CR3': Buffer.from('RAW without an embedded preview'), 'B0.CR3': Buffer.from('Another RAW without a preview') };
+    for (const [index, name] of ['A.JPG', 'B.JPEG', 'B.PNG', 'C.jpg'].entries()) {
+      const raster = sharp({ create: { width: 192, height: 128, channels: 3, background: { r: 30 + 40 * index, g: 55, b: 91 } } });
+      files[name] = await (name.endsWith('PNG') ? raster.png() : raster.jpeg()).toBuffer();
+    }
+    await Promise.all(Object.entries(files).map(([name, bytes]) => fs.writeFile(path.join(source, name), bytes)));
+
+    await openSource();
+    await verifyCurrent(page, 'A.JPG');
+    await page.getByRole('button', { name: '星级选片', exact: true }).click();
+    const workflow = page.getByRole('region', { name: '星级选片流程' });
+    const format = page.getByRole('combobox', { name: /文件格式|照片格式|浏览格式/ });
+    const first = (count) => workflow.getByRole('button', { name: `初筛 ${count}`, exact: true });
+    const second = (count) => workflow.getByRole('button', { name: `二筛 ${count}`, exact: true });
+    const third = (count) => workflow.getByRole('button', { name: `三筛 ${count}`, exact: true });
+    const all = () => workflow.getByRole('button', { name: '全部照片', exact: true });
+    await first(5).waitFor();
+    await page.keyboard.press('ArrowRight');
+    await verifyCurrent(page, 'B.JPEG');
+    await page.keyboard.press('ArrowRight');
+    await verifyCurrent(page, 'B.PNG');
+    await format.selectOption('jpg');
+    await verifyCurrent(page, 'C.jpg');
+    await format.selectOption('raw');
+    await currentPhoto(page).getByTitle('B0.CR3').waitFor();
+    await format.selectOption('jpg');
+    await verifyCurrent(page, 'C.jpg');
+    await format.selectOption('raw');
+    await currentPhoto(page).getByTitle('B0.CR3').waitFor();
+    await page.locator('.toolbar').getByRole('button', { name: '上一张', exact: true }).click();
+    await currentPhoto(page).getByTitle('A.CR3').waitFor();
+    await first(2).waitFor();
+    await workflow.getByRole('button', { name: /初筛通过/ }).click();
+    await second(1).waitFor();
+    await currentPhoto(page).getByTitle('B0.CR3').waitFor();
+
+    await all().click();
+    await format.selectOption('jpg');
+    const ratingFilter = workflow.getByRole('combobox', { name: '按星级筛选' });
+    await ratingFilter.selectOption('1');
+    await verifyCurrent(page, 'A.JPG');
+    await second(1).waitFor();
+    await first(2).click();
+    await verifyCurrent(page, 'B.JPEG');
+    await page.keyboard.press('1');
+    await verifyCurrent(page, 'C.jpg');
+    await page.keyboard.press('1');
+    await second(3).click();
+    await page.getByRole('button', { name: '多图精选', exact: true }).click();
+
+    const grid = page.getByRole('group', { name: '当前组照片' });
+    const aCard = grid.getByRole('button', { name: 'A.JPG', exact: true });
+    await aCard.focus();
+    await page.keyboard.press('Space');
+    await grid.getByRole('button', { name: 'A.JPG，已勾选', exact: true }).waitFor();
+    await grid.getByRole('button', { name: 'B.JPEG', exact: true }).focus();
+    await page.keyboard.press('Space');
+    await grid.getByRole('button', { name: 'B.JPEG，已勾选', exact: true }).waitFor();
+    const confirm = page.getByRole('button', { name: '确认本组', exact: true });
+    await confirm.click();
+    await third(2).waitFor();
+    await second(0).waitFor();
+    await page.locator('.workflow-undo').click();
+    await second(3).waitFor();
+    await grid.getByRole('button', { name: 'A.JPG，已勾选', exact: true }).waitFor();
+    await confirm.click();
+    await third(2).click();
+    await page.getByRole('button', { name: '双图对比', exact: true }).click();
+    await verifyCurrent(page, 'A.JPG');
+    await workflow.getByRole('button', { name: /确认定稿/ }).click();
+    await verifyCurrent(page, 'B.JPEG');
+    await workflow.getByRole('button', { name: '保留 2 星', exact: true }).click();
+    await third(0).waitFor();
+    await all().click();
+    await ratingFilter.selectOption('3');
+    await verifyCurrent(page, 'A.JPG');
+    await workflow.getByRole('button', { name: '评为 2 星', exact: true }).click();
+    await page.getByRole('heading', { name: '没有符合条件的照片', exact: true }).waitFor();
+    await page.locator('.workflow-undo').click();
+    await verifyCurrent(page, 'A.JPG');
+    assert.equal(await ratingFilter.inputValue(), '3');
+    await page.getByRole('button', { name: '返回文件管理', exact: true }).click();
+    await verifyCurrent(page, 'A.JPG');
+    await page.keyboard.press('ArrowRight');
+    await verifyCurrent(page, 'B.JPEG');
+    await page.keyboard.press('ArrowRight');
+    await verifyCurrent(page, 'B.PNG');
+    await page.getByRole('button', { name: '星级选片', exact: true }).click();
+    await verifyCurrent(page, 'A.JPG');
+
+    await application.close();
+    application = undefined;
+    await openSource();
+    await page.getByRole('button', { name: '返回文件管理', exact: true }).waitFor();
+    await verifyCurrent(page, 'A.JPG');
+    assert.equal(await page.getByRole('combobox', { name: /文件格式|照片格式|浏览格式/ }).inputValue(), 'jpg');
+    assert.equal(await page.getByRole('combobox', { name: '按星级筛选' }).inputValue(), '3');
+    if (process.env.QUICK_CULL_STAR_SCREENSHOT) {
+      await page.screenshot({ path: process.env.QUICK_CULL_STAR_SCREENSHOT });
+    }
+
+    const exportDialog = page.getByRole('dialog', { name: '导出原图', exact: true });
+    const unavailableSource = path.join(fixture, 'temporarily-unavailable');
+    await fs.rename(source, unavailableSource);
+    try {
+      await page.getByRole('button', { name: '导出原图', exact: true }).click();
+      await exportDialog.getByText('无法读取导出预览', { exact: true }).waitFor();
+    } finally {
+      await fs.rename(unavailableSource, source);
+    }
+    await exportDialog.getByRole('button', { name: '重试导出预览', exact: true }).click();
+    await exportDialog.getByText('命中 1 张 · 可导出 2 个文件 · 跳过 0 张', { exact: true }).waitFor();
+    await exportDialog.getByLabel('原件格式').selectOption('raw');
+    await exportDialog.getByText('命中 1 张 · 可导出 1 个文件 · 跳过 0 张', { exact: true }).waitFor();
+    await exportDialog.getByRole('button', { name: '选择文件夹并导出' }).click();
+    await exportDialog.getByText('完成 1 张 · 失败 0 张', { exact: true }).waitFor();
+    await exportDialog.getByText('本次跳过 0 张 · 新复制 1 个文件 · 复用 0 个文件', { exact: true }).waitFor();
+    await exportDialog.getByLabel('匹配方式').selectOption('at-least');
+    await exportDialog.getByLabel('星级').selectOption('1');
+    await exportDialog.getByText('命中 3 张 · 可导出 1 个文件 · 跳过 2 张', { exact: true }).waitFor();
+    await exportDialog.getByRole('button', { name: '选择文件夹并导出' }).click();
+    const reused = exportDialog.getByText('本次跳过 2 张 · 新复制 0 个文件 · 复用 1 个文件', { exact: true });
+    await reused.waitFor();
+    await application.evaluate(({ dialog }) => {
+      dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] });
+    });
+    await exportDialog.getByRole('button', { name: '选择文件夹并导出' }).click();
+    await reused.waitFor();
+    await verifyBytes(path.join(output, 'A.CR3'), files['A.CR3']);
+    assert.deepEqual(await fs.readdir(output), ['A.CR3']);
+    assert.deepEqual((await fs.readdir(source)).sort(), Object.keys(files).sort());
+    await Promise.all(Object.entries(files).map(([name, bytes]) => verifyBytes(path.join(source, name), bytes)));
+    assert.deepEqual(errors, []);
+  } catch (failure) {
+    const state = page ? await page.locator('body').innerText().catch(() => 'unavailable') : 'unavailable';
+    throw new Error(`${failure.message}\nDesktop state:\n${state}`, { cause: failure });
+  } finally {
+    if (application) await application.close();
     await fs.rm(fixture, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });

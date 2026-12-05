@@ -7,16 +7,24 @@ const { isRawFile } = require('./raw-preview.cjs');
 const raster = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp']);
 const pairRaster = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const rasterPriority = ['.jpg', '.jpeg', '.png', '.webp'];
+const jpeg = new Set(['.jpg', '.jpeg']);
 
 function formatFor(file, companions = []) {
-  if (companions.length) return 'RAW+JPG';
-  return path.extname(file).slice(1).toUpperCase().replace(/^JPEG$/, 'JPG');
+  const extension = path.extname(file).slice(1).toUpperCase().replace(/^JPEG$/, 'JPG');
+  return companions.length ? `RAW+${extension}` : extension;
 }
 
 function assetFiles(photo, scope = 'both') {
   const files = [photo, ...(photo.companions ?? [])];
   if (files.length === 1 || scope === 'both') return files;
   return files.filter((part) => (scope === 'raw-only') === isRawFile(part.path));
+}
+
+function filesForFormat(photo, format) {
+  const files = assetFiles(photo);
+  if (format === 'raw') return files.filter((part) => isRawFile(part.path));
+  if (format === 'jpg') return files.filter((part) => jpeg.has(path.extname(part.path).toLowerCase()));
+  return files;
 }
 
 function relativeIn(file, directory) {
@@ -44,20 +52,25 @@ async function ensureSourceParent(file, folder, { create = false } = {}) {
   return current;
 }
 
-async function verifyMember(part) {
+async function verifyMember(part, { expectedIdentity } = {}) {
   if (part.folder && pathKey(path.dirname(part.path)) !== pathKey(part.folder)) await ensureSourceParent(part.path, part.folder);
   const info = await probe(part.path);
   if (!info?.isFile()) throw new Error(`源照片已被移动或替换：${part.path}`);
   if (part.identity && !identityAt(info, fileIdentity(part.identity))) {
     throw new Error(`源照片已被修改，请重新打开文件夹：${part.path}`);
   }
+  if (expectedIdentity && !identityAt(info, expectedIdentity)) throw new Error(`暂存期间源照片已改变：${part.name}`);
   part.identity ??= info;
   return info;
 }
 
-async function verifyAsset(photo) {
-  const [primary] = await Promise.all(assetFiles(photo).map(verifyMember));
-  return primary;
+async function verifyAsset(photo, { requireIdentity = false } = {}) {
+  const files = assetFiles(photo);
+  if (requireIdentity && files.some((part) => !part.identity)) throw new Error(`原片尚未核验，请先查看照片：${photo.name}`);
+  const results = await Promise.allSettled(files.map((part) => verifyMember(part)));
+  const failure = results.find((result) => result.status === 'rejected');
+  if (failure) throw failure.reason;
+  return results[0].value;
 }
 
 async function scanAssets(root, { includeSubdirectories = false, maxDepth = 5, pairRawWithJpg = true, exclude = [] } = {}, compare) {
@@ -102,4 +115,4 @@ async function scanAssets(root, { includeSubdirectories = false, maxDepth = 5, p
   return found.sort((left, right) => compare(path.relative(root, left.file), path.relative(root, right.file)));
 }
 
-module.exports = { assetFiles, ensureSourceParent, formatFor, relativeIn, scanAssets, verifyAsset, verifyMember };
+module.exports = { assetFiles, ensureSourceParent, filesForFormat, formatFor, relativeIn, scanAssets, verifyAsset, verifyMember };

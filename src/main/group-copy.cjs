@@ -19,6 +19,10 @@ function sameInode(first, second) {
   return first.ino !== 0n && first.dev === second.dev && first.ino === second.ino;
 }
 
+function reusableTarget(target, source, reuseLinkedTargets) {
+  return target?.isFile() && (reuseLinkedTargets || (target.nlink === 1n && !sameInode(source, target)));
+}
+
 function validateGroupConfig(config, sourceFolder) {
   const outputRoot = config?.outputRoot ?? '';
   if (typeof outputRoot !== 'string' || (outputRoot && !path.isAbsolute(outputRoot))) {
@@ -137,27 +141,34 @@ async function linkOriginal(photo, destination, verifySource) {
   }
 }
 
-async function copyOriginal(photo, target, verifySource, { reuseExisting = true, strategy = 'copy' } = {}) {
-  const before = await verifySource(photo);
+function numberedCopies(filename, entries) {
   const indexedSuffixes = new Map();
-  const extension = path.extname(photo.name);
-  for (const entry of await fs.readdir(target)) {
-    if (entry === photo.name) continue;
+  const extension = path.extname(filename);
+  for (const entry of entries) {
+    if (entry === filename) continue;
     const { name, ext } = path.parse(entry);
     const match = / \(([1-9]\d*)\)$/u.exec(name);
     if (!match || pathKey(ext) !== pathKey(extension)) continue;
     const index = Number(match[1]);
-    if (index >= 2 && Number.isSafeInteger(index) && pathKey(numberedName(photo.name, index)) === pathKey(entry)) {
+    if (index >= 2 && Number.isSafeInteger(index) && pathKey(numberedName(filename, index)) === pathKey(entry)) {
       indexedSuffixes.set(index, entry);
     }
   }
+  return indexedSuffixes;
+}
+
+async function copyOriginal(photo, target, verifySource, {
+  reuseExisting = true, reuseLinkedTargets = true, strategy = 'copy', avoidTargets = () => false, existingTargetNames,
+} = {}) {
+  const before = await verifySource(photo);
+  const indexedSuffixes = numberedCopies(photo.name, existingTargetNames ?? await fs.readdir(target));
 
   let sourceHash;
   let hashPath = photo.path;
   const canReuse = async (candidate) => {
-    if (!reuseExisting) return false;
+    if (!reuseExisting || avoidTargets(candidate)) return false;
     const info = await probe(candidate);
-    if (!info?.isFile() || info.size !== before.size) return false;
+    if (!reusableTarget(info, before, reuseLinkedTargets) || info.size !== before.size) return false;
     sourceHash ??= await sha256(hashPath);
     let candidateHash;
     try {
@@ -168,7 +179,7 @@ async function copyOriginal(photo, target, verifySource, { reuseExisting = true,
     }
     if (candidateHash !== sourceHash) return false;
     const after = await probe(candidate);
-    return after !== null && unchanged(info, after);
+    return reusableTarget(after, before, reuseLinkedTargets) && unchanged(info, after);
   };
 
   // Check all known numbered variants before filling a gap in the sequence.
@@ -186,6 +197,7 @@ async function copyOriginal(photo, target, verifySource, { reuseExisting = true,
       if (indexedSuffixes.has(index)) continue;
       const filename = numberedName(photo.name, index);
       const candidate = path.join(target, filename);
+      if (avoidTargets(candidate)) continue;
       try {
         await linkOriginal(photo, candidate, verifySource);
         return { status: 'copied', path: candidate, name: filename, method: 'hardlink' };
@@ -207,6 +219,7 @@ async function copyOriginal(photo, target, verifySource, { reuseExisting = true,
       if (indexedSuffixes.has(index)) continue;
       const filename = numberedName(photo.name, index);
       const candidate = path.join(target, filename);
+      if (avoidTargets(candidate)) continue;
       try {
         await publish(staged, candidate);
         return { status: 'copied', path: candidate, name: filename, ...(strategy === 'hardlink' ? { method: 'copy' } : {}) };
@@ -220,9 +233,40 @@ async function copyOriginal(photo, target, verifySource, { reuseExisting = true,
   }
 }
 
-async function sameContents(source, target, sourceInfo, targetInfo) {
-  return targetInfo?.isFile() && sourceInfo.size === targetInfo.size && await sha256(source) === await sha256(target) &&
-    unchanged(targetInfo, await probe(target) ?? {});
+async function sameContents(source, target, sourceInfo, targetInfo, reuseLinkedTargets) {
+  if (!reusableTarget(targetInfo, sourceInfo, reuseLinkedTargets) || sourceInfo.size !== targetInfo.size ||
+      await sha256(source) !== await sha256(target)) return false;
+  const current = await probe(target);
+  return reusableTarget(current, sourceInfo, reuseLinkedTargets) && unchanged(targetInfo, current);
+}
+
+async function sameTarget(target, previous, source, reuseLinkedTargets) {
+  const current = await probe(target);
+  return reusableTarget(current, source, reuseLinkedTargets) && unchanged(previous, current);
+}
+
+async function findCompleteCopy(photos, directory, baseline, verifySource, {
+  existingTargetNames, reuseLinkedTargets, avoidTargets,
+}) {
+  const suffixes = [...numberedCopies(photos[0].name, existingTargetNames).keys()].sort((a, b) => a - b);
+  if (!suffixes.length) return null;
+  // Try complete matching sets before an earlier vacant name can split a repeat export across suffixes.
+  for (const suffix of [1, ...suffixes]) {
+    const targets = photos.map((photo) => path.join(directory, numberedName(photo.name, suffix)));
+    if (targets.some(avoidTargets)) continue;
+    const existing = await Promise.all(targets.map(probe));
+    if (!existing.every(Boolean)) continue;
+    const contents = await Promise.all(photos.map((photo, member) =>
+      sameContents(photo.path, targets[member], baseline[member], existing[member], reuseLinkedTargets)));
+    if (!contents.every(Boolean)) continue;
+    await Promise.all(photos.map(verifySource));
+    const stable = await Promise.all(targets.map((target, member) =>
+      sameTarget(target, existing[member], baseline[member], reuseLinkedTargets)));
+    if (!stable.every(Boolean)) continue;
+    const files = targets.map((target, member) => ({ status: 'exists', path: target, name: path.basename(target), originalPath: photos[member].path }));
+    return { ...files[0], files };
+  }
+  return null;
 }
 
 async function copyExact(photo, destination, before, verifySource, strategy) {
@@ -254,17 +298,26 @@ async function removeCreatedCopy({ path: file, identity }) {
   await fs.unlink(file);
 }
 
-async function copyAsset(photos, directory, verifySource, { reuseExisting = true, strategy = 'copy' } = {}) {
+async function copyAsset(photos, directory, verifySource, {
+  reuseExisting = true, reuseLinkedTargets = true, strategy = 'copy', avoidTargets = () => false, existingTargetNames,
+} = {}) {
   if (photos.length === 1) {
-    const result = await copyOriginal(photos[0], directory, verifySource, { reuseExisting, strategy });
+    const result = await copyOriginal(photos[0], directory, verifySource, {
+      reuseExisting, reuseLinkedTargets, strategy, avoidTargets, existingTargetNames,
+    });
     return { ...result, files: [{ ...result, originalPath: photos[0].path }] };
   }
   const baseline = await Promise.all(photos.map(verifySource));
+  if (reuseExisting && existingTargetNames) {
+    const complete = await findCompleteCopy(photos, directory, baseline, verifySource, { existingTargetNames, reuseLinkedTargets, avoidTargets });
+    if (complete) return complete;
+  }
   for (let index = 1; ; index += 1) {
     const targets = photos.map((photo) => path.join(directory, numberedName(photo.name, index)));
+    if (targets.some(avoidTargets)) continue;
     const existing = await Promise.all(targets.map(probe));
     const reusable = await Promise.all(existing.map((info, member) => info && reuseExisting &&
-      sameContents(photos[member].path, targets[member], baseline[member], info)));
+      sameContents(photos[member].path, targets[member], baseline[member], info, reuseLinkedTargets)));
     if (existing.some((info, member) => info && !reusable[member])) continue;
 
     const files = [];
@@ -282,6 +335,12 @@ async function copyAsset(photos, directory, verifySource, { reuseExisting = true
         written.push({ path: target, identity: await probe(target) });
         files.push({ status: 'copied', path: target, name, originalPath: photo.path, method });
       }
+      if (!reuseLinkedTargets) await Promise.all(files.map(async ({ status, path: target }, member) => {
+        if (status !== 'exists') return;
+        if (!await sameTarget(target, existing[member], baseline[member], reuseLinkedTargets)) {
+          throw Object.assign(new Error(`已有导出文件在复制期间发生变化：${target}`), { code: 'EEXIST' });
+        }
+      }));
       return { ...files[0], status: written.length ? 'copied' : 'exists', files };
     } catch (error) {
       const rollback = await Promise.allSettled(written.map(removeCreatedCopy));

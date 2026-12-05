@@ -41,6 +41,10 @@ function cleanResume(value) {
   return { ...(pair && { pair }), ...(batch && { batch }), ...(['pair', 'batch'].includes(value?.mode) && { mode: value.mode }) };
 }
 
+function resumeKey(view) {
+  return view?.workspace === 'stars' ? 'starResume' : 'resume';
+}
+
 function cleanProgress(value, counts) {
   const total = counts ? Math.min(naturalInteger(value?.total ?? counts.totalCount), counts.totalCount) : naturalInteger(value?.total);
   return { index: Math.min(naturalInteger(value?.index), total), total,
@@ -102,9 +106,9 @@ class SourceHistory {
     return this.list();
   }
 
-  get(folder) {
+  get(folder, view) {
     const saved = this.#pending.get(folder) ?? sourceSettings(this.#store.current, folder);
-    return { resume: cleanResume(saved.resume), view: saved.view };
+    return { resume: cleanResume(saved[resumeKey(view ?? saved.view)]), view: saved.view };
   }
 
   async touch(folder, counts, visibleCount) {
@@ -127,11 +131,12 @@ class SourceHistory {
   }
 
   remember(folder, input, view, counts) {
-    const stored = this.get(folder);
-    const resume = { ...stored.resume, ...cleanResume(input) };
+    const saved = this.#pending.get(folder) ?? sourceSettings(this.#store.current, folder);
+    const key = resumeKey(view);
+    const resume = { ...cleanResume(saved[key]), ...cleanResume(input) };
     const position = resume[resume.mode ?? 'pair'];
     const progress = cleanProgress(input?.progress ?? { index: counts.totalCount && (position ? position.index + 1 : 1) }, counts);
-    this.#schedule(folder, { resume, view, progress });
+    this.#schedule(folder, { resume: cleanResume(saved.resume), starResume: cleanResume(saved.starResume), [key]: resume, view, progress });
     return this.list();
   }
 
@@ -139,12 +144,12 @@ class SourceHistory {
     const saved = this.#pending.get(folder) ?? sourceSettings(this.#store.current, folder);
     const recent = this.#entries(this.#store.current).find((entry) => entry.path === folder);
     const progress = cleanProgress({ ...(saved.progress ?? recent?.progress), total: visibleCount }, counts);
-    this.#schedule(folder, { resume: cleanResume(saved.resume), view, progress });
+    this.#schedule(folder, { resume: cleanResume(saved.resume), starResume: cleanResume(saved.starResume), view, progress });
   }
 
   #schedule(folder, position) {
     const earlier = this.#pending.get(folder) ?? sourceSettings(this.#store.current, folder);
-    if (JSON.stringify(position) === JSON.stringify({ resume: earlier.resume, view: earlier.view, progress: earlier.progress })) return;
+    if (JSON.stringify(position) === JSON.stringify({ resume: earlier.resume, starResume: earlier.starResume, view: earlier.view, progress: earlier.progress })) return;
     this.#pending.set(folder, position);
     clearTimeout(this.#timer);
     this.#timer = setTimeout(() => { void this.flush().catch(() => {}); }, SAVE_DELAY);

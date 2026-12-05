@@ -1,7 +1,8 @@
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { lstat, realpath } = require('node:fs/promises');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, MessageChannelMain, nativeImage, net, protocol, shell } = require('electron');
 const { PhotoService } = require('../main/photo-service.cjs');
 const { StagingStore } = require('../main/staging-store.cjs');
 const { createImageCache, createPreviewCancellation } = require('../main/image-cache.cjs');
@@ -10,6 +11,7 @@ const { readPhotoMetadata } = require('../main/photo-metadata.cjs');
 const { pathKey } = require('../main/group-copy.cjs');
 const { canonicalDirectory } = require('../main/source-history.cjs');
 const { watchPhotoFolder } = require('../main/folder-watch.cjs');
+const { runOriginalExport } = require('../main/original-export.cjs');
 
 const previewScheme = 'photo-preview';
 protocol.registerSchemesAsPrivileged([{ scheme: previewScheme, privileges: {
@@ -27,7 +29,7 @@ const writeActions = new Set([
   'save-shortcuts', 'save-groups', 'toggle-favorite', 'copy-to-group', 'delete-photo',
   'restore-recent', 'clear-recent', 'list-recent', 'list-favorites', 'commit-batch', 'record-draft', 'undo',
   'save-preferences', 'stage-change', 'clear-staging', 'undo-staging', 'commit-staging', 'export-xmp',
-  'remove-recent-folder', 'remember-position', 'refresh-folder',
+  'remove-recent-folder', 'remember-position', 'refresh-folder', 'set-view', 'rate-photos', 'undo-rating', 'export-originals',
 ]);
 const parallelFolderActions = new Set(['remove-recent-folder', 'remember-position', 'save-shortcuts', 'refresh-folder']);
 
@@ -41,14 +43,14 @@ function registerPreviewHandler(service, cache) {
     let scope;
     try {
       const url = new URL(request.url);
-      const id = /^\/([\w-]+)$/.exec(url.pathname)?.[1];
+      const [, id, format] = /^\/([\w-]+)(?:~(raw|jpg))?$/.exec(url.pathname) ?? [];
       if (request.method !== 'GET' || !id || !['image', 'thumbnail', 'preview'].includes(url.hostname)) {
         return new Response(null, { status: 404, headers: origins });
       }
       scope = cancellation.begin(url.searchParams.get('r'), request.signal);
       const signal = scope.signal;
       signal?.throwIfAborted();
-      const filePath = await service.getPreviewPath(id);
+      const filePath = await service.getPreviewPath(id, format);
       signal?.throwIfAborted();
       if (url.hostname !== 'image' || isRawFile(filePath)) {
         const data = url.hostname === 'image'
@@ -89,9 +91,11 @@ function registerHandlers(service, staging, cache) {
   let refreshing = false;
   let stopWatching;
   let watchedKey;
+  let exportPreview;
+  let exportJob;
 
   function photoWithMedia(photo) {
-    return { ...photo, thumbnailUrl: `${previewScheme}://thumbnail/${photo.id}` };
+    return { ...photo, thumbnailUrl: photo.thumbnailUrl ?? `${previewScheme}://thumbnail/${photo.id}` };
   }
 
   function progress(window, channel) {
@@ -164,6 +168,7 @@ function registerHandlers(service, staging, cache) {
       // Opening may migrate bookmarks or complete a journaled file move.
       pendingWrites.add(loading);
       const opened = await loading;
+      if (activeFolder !== opened.path) exportPreview = undefined;
       activeFolder = opened.path;
       openedFolders.add(opened.path);
       updateWatch(window);
@@ -240,6 +245,33 @@ function registerHandlers(service, staging, cache) {
     return true;
   }
 
+  async function previewOriginalExport(request) {
+    const { plan, preview } = await service.prepareOriginalExport(request);
+    if (activeFolder !== plan.sourceFolder) throw new Error('文件夹已切换，请重新预览导出。');
+    const token = randomUUID();
+    exportPreview = { token, plan };
+    return { ...preview, token };
+  }
+
+  async function exportOriginals(window, request) {
+    if (exportJob) throw new Error('正在导出原图。');
+    const preview = exportPreview;
+    if (!preview || request?.token !== preview.token || preview.plan.sourceFolder !== activeFolder) {
+      throw new Error('请重新预览要导出的照片。');
+    }
+    const controller = new AbortController();
+    exportJob = controller;
+    try {
+      const directory = await chooseDirectory(window, '选择原图导出文件夹');
+      if (!directory || controller.signal.aborted) return { canceled: true };
+      if (exportPreview !== preview || activeFolder !== preview.plan.sourceFolder) throw new Error('文件夹已切换，请重新预览导出。');
+      return await runOriginalExport(preview.plan, directory, { signal: controller.signal,
+        onProgress: progress(window, 'photos:original-export-progress') });
+    } finally {
+      exportJob = undefined;
+    }
+  }
+
   const handlers = {
     'get-shortcuts': () => service.getShortcuts(),
     'save-shortcuts': (_window, shortcuts) => service.saveShortcuts(shortcuts),
@@ -291,7 +323,8 @@ function registerHandlers(service, staging, cache) {
       const result = await service.undo();
       return { ...result, restored: result.restored.map(photoWithMedia) };
     },
-    'get-metadata': async (_window, id) => readPhotoMetadata(await service.getPreviewPath(id)),
+    'get-metadata': async (_window, id) => readPhotoMetadata(await service.getViewedPreviewPath(id)),
+    'get-editor-source': (_window, request) => service.getEditorSource(request),
     'reveal-photo': (_window, id) => revealPhoto(id),
     'open-photo-externally': (_window, id) => openPhotoExternally(id),
     'show-photo-context-menu': (window, id) => showPhotoContextMenu(window, id),
@@ -305,10 +338,15 @@ function registerHandlers(service, staging, cache) {
       updateWatch(window);
       return preferences;
     },
-    'set-view': async (_window, request) => {
-      const result = await service.setView(request);
+    'set-view': async (window, request) => {
+      const requestId = request?.sortRequestId;
+      const sendProgress = progress(window, 'photos:capture-sort-progress');
+      const onCaptureProgress = Number.isSafeInteger(requestId) ? (value) => sendProgress({ requestId, ...value }) : undefined;
+      const result = await service.setView(request, { onCaptureProgress });
       return { ...result, photos: result.photos.map(photoWithMedia) };
     },
+    'rate-photos': (_window, request) => service.ratePhotos(request),
+    'undo-rating': (_window, request) => service.undoRating(request),
     'get-staging': () => staging.snapshot(activeFolder),
     'restore-staging': () => staging.recover(activeFolder),
     'clear-staging': () => staging.discard(activeFolder),
@@ -321,6 +359,12 @@ function registerHandlers(service, staging, cache) {
     'export-xmp': async () => {
       const current = await staging.snapshot(activeFolder);
       return service.exportXmp(current.items);
+    },
+    'preview-original-export': (_window, request) => previewOriginalExport(request),
+    'export-originals': (window, request) => exportOriginals(window, request),
+    'cancel-original-export': () => {
+      exportJob?.abort();
+      return Boolean(exportJob);
     },
   };
 
@@ -345,11 +389,16 @@ function registerHandlers(service, staging, cache) {
       }
     });
   }
-  return { confirmLeave, flushPositions: () => service.flushPositions(), closeFolder: () => {
+  return { confirmLeave, async flushPositions(window) {
+    const position = await closingPosition(window);
+    if (position) await service.rememberPosition(position);
+    await service.flushPositions();
+  }, closeFolder: () => {
     stopWatching?.();
     stopWatching = undefined;
     watchedKey = undefined;
     activeFolder = undefined;
+    exportPreview = undefined;
     openedFolders.clear();
     service.closeFolder();
   } };
@@ -367,13 +416,30 @@ function developmentUrl() {
   return null;
 }
 
+function closingPosition(window) {
+  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return Promise.resolve();
+  const { port1, port2 } = new MessageChannelMain();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => finish(), 300);
+    function finish(position) {
+      clearTimeout(timer);
+      port1.close();
+      resolve(position);
+    }
+    port1.once('message', ({ data }) => finish(data));
+    port1.start();
+    try { window.webContents.postMessage('photos:closing-position', null, [port2]); }
+    catch { port2.close(); finish(); }
+  });
+}
+
 function requestExit(window, quitApplication) {
   if (exitRequest) return;
   quitting = true;
   exitRequest = (async () => {
     await Promise.allSettled([...pendingWrites]);
     if (runtime && !await runtime.confirmLeave(window, true)) return;
-    await runtime?.flushPositions();
+    await runtime?.flushPositions(window);
     if (quitApplication) {
       exitApproved = true;
       app.quit();

@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { test } = require('node:test');
 const { setTimeout: wait } = require('node:timers/promises');
+const sharp = require('sharp');
 const { DEFAULT_SHORTCUTS, PhotoService } = require('../src/main/photo-service.cjs');
 const { DEFAULT_GROUP_ORDER } = require('../src/shared/shortcuts.cjs');
 const { fingerprint } = require('../src/main/managed-files.cjs');
@@ -31,6 +32,120 @@ async function fixture(t, trashItem) {
   });
   return { root, source, outputs, dataDir, service, recycled, fakeTrash };
 }
+
+test('first folder open verifies a small window and lazily authorizes the next original', async (t) => {
+  const { service, source, dataDir } = await fixture(t);
+  const names = Array.from({ length: 40 }, (_, index) => `${String(index + 1).padStart(3, '0')}.jpg`);
+  const photo = (date) => sharp({ create: { width: 4, height: 4, channels: 3, background: '#333333' } })
+    .withExif({ IFD2: { DateTimeOriginal: date } }).jpeg().toBuffer();
+  const [initialBytes, replacement] = await Promise.all([photo('2026:11:17 15:34:56'), photo('2026:11:17 15:35:56')]);
+  await Promise.all(names.map((name, index) => fs.writeFile(path.join(source, name), Buffer.concat([initialBytes, Buffer.alloc(index)]))));
+  const lstat = fs.lstat;
+  const readNames = new Set();
+  t.mock.method(fs, 'lstat', async (file, ...args) => {
+    const name = path.basename(file);
+    if (/^\d{3}\.jpg$/u.test(name)) readNames.add(name);
+    return lstat(file, ...args);
+  });
+
+  const opened = await service.openFolder(source);
+  const first = opened.photos[0];
+  const later = opened.photos.at(-1);
+  assert.deepEqual(opened.photos.map(({ name }) => name), names);
+  assert.equal(first.size, initialBytes.length);
+  assert.equal(later.size, null);
+  assert.ok(readNames.size < 12);
+  assert.ok(!readNames.has(later.name));
+  await assert.rejects(service.deletePhoto(later.id), /尚未核验/);
+  assert.equal(await service.getPreviewPath(later.id), later.path);
+  assert.equal((await service.verifyStageIdentity(later.id)).files.length, 1);
+  await fs.writeFile(later.path, replacement);
+  await assert.rejects(service.deletePhoto(later.id), /已被修改/);
+  await assert.rejects(service.toggleFavorite(later.id), /已被修改/);
+
+  const refreshed = await service.refreshFolder();
+  assert.equal(refreshed.photos[0].id, first.id);
+  assert.notEqual(refreshed.photos.at(-1).id, later.id);
+  await service.rememberPosition({ path: refreshed.path, mode: 'pair',
+    pair: { relativeName: later.name, index: names.length - 1, next: [], previous: [] } });
+  await service.flushPositions();
+  const restarted = new PhotoService({ dataDir });
+  readNames.clear();
+  const resumed = await restarted.openFolder(source);
+  assert.equal(resumed.photos[0].size, null);
+  assert.ok(readNames.has(later.name));
+  assert.ok(!readNames.has(first.name));
+  readNames.clear();
+  const selectedPath = path.join(resumed.path, names[20]);
+  const dropped = await new PhotoService({ dataDir }).openFolder(source, { selectedPath });
+  assert.ok(dropped.photos[20].size);
+  assert.ok(readNames.has(names[20]));
+  assert.ok(!readNames.has(later.name));
+  const sorted = await restarted.setView({ sort: 'size', direction: 'desc' });
+  assert.equal(sorted.photos[0].size, initialBytes.length + 38);
+  assert.ok(sorted.photos.every(({ size }) => Number.isFinite(size)));
+  const progress = [];
+  const chronological = await restarted.setView({ sort: 'capturedAt' }, { onCaptureProgress: (event) => progress.push(event) });
+  assert.equal(chronological.photos[0].id, resumed.photos.at(-1).id);
+  assert.deepEqual(progress, [{ done: 0, total: 40 }, { done: 24, total: 40 }, { done: 40, total: 40 }]);
+  await restarted.setView({ sort: 'capturedAt' }, { onCaptureProgress: () => assert.fail('capture dates were already cached') });
+  await restarted.flushPositions();
+});
+
+test('an unwarmed RAW pair can recover a verified journal identity without decoding a preview', async (t) => {
+  const { service, source, dataDir } = await fixture(t);
+  await Promise.all(Array.from({ length: 16 }, (_, index) => fs.writeFile(path.join(source, `${index + 1}.jpg`), 'JPEG')));
+  const raw = path.join(source, 'zzz.CR3');
+  await fs.writeFile(raw, 'RAW without an embedded preview');
+  await fs.writeFile(path.join(source, 'zzz.JPG'), 'JPEG companion');
+  const opened = await service.openFolder(source);
+  const later = opened.photos.at(-1);
+  assert.throws(() => service.getStageIdentity(later.id), /无法核验/);
+  const lstat = fs.lstat;
+  let checkedOriginals = 0;
+  const rawCheckStarted = Promise.withResolvers();
+  const releaseRawCheck = Promise.withResolvers();
+  t.mock.method(fs, 'lstat', async (file, ...args) => {
+    const name = path.basename(file);
+    if (/^zzz\.(?:CR3|JPG)$/u.test(name)) checkedOriginals++;
+    if (name === 'zzz.CR3') {
+      rawCheckStarted.resolve();
+      await releaseRawCheck.promise;
+    }
+    return lstat(file, ...args);
+  });
+  const preview = service.getPreviewPath(later.id, 'raw');
+  await rawCheckStarted.promise;
+  const identity = service.verifyStageIdentity(later.id);
+  releaseRawCheck.resolve();
+  assert.equal(path.basename(await preview), 'zzz.CR3');
+  assert.equal((await identity).files.length, 2);
+  checkedOriginals = 0;
+  const staging = new StagingStore(dataDir, service);
+  await staging.mark(opened.path, { id: later.id, action: 'delete' });
+  assert.equal(checkedOriginals, 0);
+  await staging.keep(opened.path);
+
+  const restarted = new PhotoService({ dataDir });
+  const resumed = await restarted.openFolder(source);
+  const revived = resumed.photos.at(-1);
+  assert.throws(() => restarted.getStageIdentity(revived.id), /无法核验/);
+  const recovered = new StagingStore(dataDir, restarted);
+  assert.equal((await recovered.snapshot(resumed.path, true)).items[0].id, revived.id);
+  assert.equal(restarted.getStageIdentity(revived.id).files.length, 2);
+
+  await fs.writeFile(raw, 'another RAW at the same filename');
+  const reloaded = new PhotoService({ dataDir });
+  const readAgain = await reloaded.openFolder(source);
+  const stagedAgain = new StagingStore(dataDir, reloaded);
+  assert.equal((await stagedAgain.snapshot(readAgain.path, true)).items[0].id, later.id);
+  assert.throws(() => reloaded.getStageIdentity(readAgain.photos.at(-1).id), /无法核验/);
+  const commit = await stagedAgain.commit(readAgain.path);
+  assert.equal(commit.failed.length, 1);
+  assert.deepEqual(commit.removed, []);
+  assert.equal(await fs.readFile(raw, 'utf8'), 'another RAW at the same filename');
+  await stagedAgain.discard(readAgain.path);
+});
 
 test('recent source progress survives a folder switch and restart and missing entries can be removed', async (t) => {
   const { service, source, root, dataDir } = await fixture(t);
@@ -305,12 +420,12 @@ test('a supported same-volume hard link is used without blocking later source op
   const testLink = path.join(outputs, 'link-capability');
   try {
     await fs.link(original, testLink);
-    await fs.unlink(testLink);
   } catch (error) {
-    if (!['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM', 'EXDEV'].includes(error.code)) throw error;
-    t.skip('Same-volume hard links are unavailable to this test runner.');
+    if (!['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM', 'EACCES', 'EXDEV'].includes(error.code)) throw error;
+    t.skip(`Hard-link creation is unavailable to this test runner (${error.code}).`);
     return;
   }
+  await fs.unlink(testLink);
   await service.savePreferences({ copyStrategy: 'hardlink' });
   const { photos: [photo] } = await service.openFolder(source);
   await service.saveGroups({ outputRoot: outputs, bindings: { 1: '备份' } });
@@ -508,10 +623,11 @@ test('rejects substituting a group directory with a symlink to another folder', 
     await fs.symlink(source, group, process.platform === 'win32' ? 'junction' : 'dir');
   } catch (error) {
     if (!['EPERM', 'EACCES', 'ENOSYS'].includes(error.code)) throw error;
-    t.skip('Creating directory links requires permissions unavailable to this test runner.');
+    t.skip(`Directory-link creation is unavailable to this test runner (${error.code}).`);
     return;
   }
 
+  assert.equal(await fs.realpath(group), await fs.realpath(source));
   await assert.rejects(service.copyToGroup({ id: photo.id, digit: 1 }), /实际文件夹/);
   assert.deepEqual(await fs.readdir(source), ['image.jpg']);
 });

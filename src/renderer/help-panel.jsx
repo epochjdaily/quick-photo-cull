@@ -13,8 +13,10 @@ const shortcutSections = [
   ['多图精选', ['batchUp', 'batchDown', 'batchSelect', 'batchConfirm', 'batchKeepOnly']],
 ]
 const helpTabs = ['快捷键速查', '功能与流程说明']
+const fileActions = new Set(['delete', 'deleteLeft', 'favorite', 'commitStaging'])
 const startKeys = ['openFolder', 'previous', 'next', 'delete', 'favorite', 'undo']
 const workflows = [
+  ['按三轮星级选片', '打开「星级选片」，1 星通过初筛、2 星标为值得精修、3 星确认采用原图。可仅看 RAW 或 JPG，最后在「导出原图」按精确星级或最低星级复制。'],
   ['先快速初筛，再做多图精选', '在双图中逐张比较、收藏和归类。打开归类子目录后切换到多图精选，可用整组缩放查看同一部位。双击最满意的照片后，本组其余原图移入最近删除，并进入下一组。'],
   ['固定左图作参考', '把满意的照片锁在左侧，方向键只切换右侧候选。候选更好时可以晋升为新参考。锁定时用 Tab 在两个画面之间切换操作焦点。'],
   ['恢复移走的照片', '删除会把原件移进当前目录的最近删除，可以在应用内恢复。清空时由应用核验登记的照片并送入系统回收站或废纸篓。'],
@@ -70,8 +72,8 @@ export function StartGuide({ workspace, onOpen, onRecent, onRemoveRecent, onHelp
           <h2>三步开始</h2>
           <ol>
             <li>打开要筛选的照片文件夹。</li>
-            <li>对照两张照片，收藏、删除或归类右侧照片。</li>
-            <li>打开「多图精选」，从连拍中挑出要留的照片。</li>
+            <li>打开「星级选片」，用双图或多图视图比较。</li>
+            <li>逐轮标记 1–3 星，再按星级导出原图。</li>
           </ol>
           <dl className="start-guide-keys">{startKeys.map((action) => <div key={action}>
             <dt><Keycap shortcut={workspace.shortcuts[action]} /></dt><dd>{SHORTCUT_NAMES[action].split(' / ')[0]}</dd>
@@ -123,11 +125,18 @@ export function HelpPanel({ workspace, onClose }) {
     </div>
     <div className="dialog-body help-content" id={`${tabBase}-content-0`} role="tabpanel"
       aria-labelledby={`${tabBase}-tab-0`} hidden={tab !== 0} tabIndex={0}>
-      <p className="help-current">当前界面 <strong>{scopeLabels[scope]}</strong></p>
+      <p className="help-current">当前界面 <strong>{workspace.starMode ? '星级选片' : scopeLabels[scope]}</strong></p>
       <div className="help-shortcuts">
+        {workspace.starMode && <section>
+          <h3>星级选片</h3>
+          <dl>
+            <div className="help-action-current"><dt>清除评级、设为 1–3 星</dt><dd><kbd>0–3</kbd></dd></div>
+            <div className="help-action-current"><dt>跳过或保留当前星级</dt><dd><Keycap shortcut={workspace.shortcuts.delete} /></dd></div>
+          </dl>
+        </section>}
         {shortcutSections.map(([heading, actions]) => <section key={heading}>
           <h3>{heading}</h3>
-          <dl>{actions.map((action) => {
+          <dl>{actions.filter((action) => !workspace.starMode || !fileActions.has(action)).map((action) => {
             const key = workspace.shortcuts[action]
             const active = resolveShortcutAction(workspace.shortcuts, key, scope) === action
             return <div key={action} className={active ? 'help-action-current' : ''}>
@@ -135,12 +144,12 @@ export function HelpPanel({ workspace, onClose }) {
             </div>
           })}</dl>
         </section>)}
-        <section>
+        {!workspace.starMode && <section>
           <h3>当前目录的分组</h3>
           {groupKeys.length ? <dl>{groupKeys.map((key) => <div key={key} className={browsing ? 'help-action-current' : ''}>
             <dt>{groups.bindings[key]}</dt><dd><Keycap shortcut={key} /></dd>
           </div>)}</dl> : <p>在「编辑分组」中为照片设置目标子文件夹和快捷键。</p>}
-        </section>
+        </section>}
       </div>
     </div>
     <div className="dialog-body help-content" id={`${tabBase}-content-1`} role="tabpanel"

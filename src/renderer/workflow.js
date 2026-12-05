@@ -1,10 +1,15 @@
-export const DEFAULT_VIEW = { sort: 'name', direction: 'asc', filter: 'all' }
 export { DEFAULT_PREFERENCES } from '../shared/preferences.js'
+export { DEFAULT_VIEW, EMPTY_STAR_COUNTS, roundRating } from '../shared/workspace-view.js'
+import { applyStageIntent, hasStageIntents, stageActions } from '../shared/stage-intent.js'
 
 export const EMPTY_STAGE = { items: [], recovered: false, canUndo: false }
 
-function hasIntent(item) {
-  return item.markedDelete || item.markedFavorite || item.groups.length > 0 || item.favorite === false
+export function reviewChange(id, stage) {
+  return stage === 'first' ? { id, skip: true } : { id, reviewed: stage }
+}
+
+export function workspacePositionKey(path, { workspace, stage }) {
+  return JSON.stringify([path, workspace, workspace === 'stars' ? stage : null])
 }
 
 export function stageSummary(stage) {
@@ -17,26 +22,20 @@ export function stageSummary(stage) {
 
 export function predictStageChange(stage, request, photos) {
   const changed = new Map(stage.items.map((item) => [item.id, item]))
-  const targets = request.action === 'batch'
-    ? (request.batchAction === 'favorite' ? request.keepIds : request.ids)
-    : [request.id]
-  for (const id of targets) {
+  for (const { action, id, shortcut, force } of stageActions(request)) {
     const photo = photos.find((entry) => entry.id === id)
     if (!photo) continue
     const staged = changed.get(id)
-    const item = { id, relativeName: photo.relativeName ?? photo.name, markedDelete: false, markedFavorite: false, groups: [], ...staged }
-    if (request.action === 'group') {
-      item.groups = item.groups.includes(request.shortcut)
-        ? item.groups.filter((group) => group !== request.shortcut) : [...item.groups, request.shortcut]
-    } else if (request.action === 'delete' || (request.action === 'batch' && request.batchAction === 'move')) {
-      item.markedDelete = request.action === 'batch' ? !request.keepIds.includes(id) : !item.markedDelete
+    const current = { markedDelete: Boolean(staged?.markedDelete), favorite: staged?.favorite ?? null,
+      targets: (staged?.groups ?? []).map((key) => ({ shortcut: key })) }
+    const next = applyStageIntent(current, { action, force, target: { shortcut } }, photo.favorite)
+    if (hasStageIntents(next)) {
+      changed.set(id, { ...staged, id, relativeName: photo.relativeName ?? photo.name,
+        markedDelete: next.markedDelete, markedFavorite: next.favorite === true, favorite: next.favorite,
+        groups: next.targets.map((target) => target.shortcut) })
     } else {
-      const desired = request.action === 'batch' || !(item.favorite ?? photo.favorite)
-      item.favorite = Boolean(photo.favorite) === desired ? null : desired
-      item.markedFavorite = item.favorite === true
+      changed.delete(id)
     }
-    if (hasIntent(item)) changed.set(id, item)
-    else changed.delete(id)
   }
   return { ...stage, items: [...changed.values()], canUndo: true }
 }

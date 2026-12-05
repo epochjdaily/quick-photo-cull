@@ -10,6 +10,7 @@ import { FIT_ZOOM, PIXEL_ZOOM } from './preview-geometry.js'
 import { useBurstCulling } from './burst-culling.js'
 import { useSharpnessRanks } from './photo-analysis.js'
 import { GroupPanel, Notices, StageBar, StatusBar, ThumbnailRail, Toolbar, ViewControls, WorkflowBar } from './workspace-controls.jsx'
+import { OriginalExportDialog, StarControls, StarEmpty } from './star-controls.jsx'
 import { useWorkspace } from './use-workspace.js'
 import './styles.css'
 
@@ -57,7 +58,7 @@ function useBrowsingKeyboard(workspace, dialog, commands) {
         }
         return
       }
-      if (action === 'commitStaging' && workspace.stage.items.length) {
+      if (!workspace.starMode && action === 'commitStaging' && workspace.stage.items.length) {
         event.preventDefault()
         if (!event.repeat) void workspace.commitStaged()
         return
@@ -65,6 +66,18 @@ function useBrowsingKeyboard(workspace, dialog, commands) {
       if (workspace.manager || !workspace.path) return
 
       const batch = workspace.mode === 'batch'
+      if (workspace.starMode && /^[0-3]$/.test(shortcut)) {
+        event.preventDefault()
+        if (!event.repeat) void workspace.rateCurrent(Number(shortcut))
+        return
+      }
+      if (workspace.starMode && ['delete', 'deleteLeft', 'favorite'].includes(action)) {
+        if (action === 'delete' && workspace.starStage !== 'all') {
+          event.preventDefault()
+          if (!event.repeat) void workspace.reviewCurrent()
+        }
+        return
+      }
       if (['pin', 'promotePin', 'burst'].includes(action)) {
         event.preventDefault()
         if (event.repeat) return
@@ -87,7 +100,7 @@ function useBrowsingKeyboard(workspace, dialog, commands) {
         return
       }
       const groupKey = !action && event.shiftKey ? shortcut.split('+').filter((part) => part !== 'Shift').join('+') : null
-      const group = !action && (Object.hasOwn(groups.bindings, shortcut) || /^\d$/.test(shortcut) ? shortcut
+      const group = !workspace.starMode && !action && (Object.hasOwn(groups.bindings, shortcut) || /^\d$/.test(shortcut) ? shortcut
         : groupKey && groups.bindings[groupKey] ? groupKey : null)
       const control = target instanceof HTMLElement ? target.closest('button, summary, input[type=checkbox]') : null
       if (control && (shortcut === 'Enter' || shortcut === 'Space')) {
@@ -108,8 +121,13 @@ function useBrowsingKeyboard(workspace, dialog, commands) {
           if (id) workspace.focusBatch(id)
         } else if (action === 'delete') workspace.changeDraft(focus, 'remove')
         else if (action === 'batchSelect') workspace.changeDraft(focus, 'keep')
-        else if (action === 'batchConfirm') workspace.commit('move')
-        else if (action === 'batchKeepOnly' && focus) workspace.commit('move', focus)
+        else if (action === 'batchConfirm') {
+          if (workspace.starMode) void workspace.confirmStarBatch()
+          else void workspace.commit('move')
+        } else if (action === 'batchKeepOnly' && focus) {
+          if (workspace.starMode) void workspace.confirmStarBatch(focus)
+          else void workspace.commit('move', focus)
+        }
       } else if (action === 'previous') workspace.navigate(-1)
       else if (action === 'next') workspace.navigate(1)
       else if (action === 'delete') workspace.deleteCurrent()
@@ -140,6 +158,9 @@ function App() {
   const latestTarget = useRef(null)
   const { current, previous, path, opening, deleting, photos, index, selection, mode, manager, batch, batchPhotos, pinnedPhotoId, activePane, preferences } = workspace
   const blocked = opening || deleting
+  const { starMode, starStage, starBusy } = workspace
+  const photoContextMenu = starMode ? undefined : workspace.showPhotoContextMenu
+  const starBatch = starMode ? { first: 1, second: 2, third: 3 }[starStage] ?? 0 : null
   const stageItems = useMemo(() => new Map(workspace.stage.items.map((item) => [item.id, item])), [workspace.stage.items])
   const burst = useBurstCulling(api, path, photos, index, preferences.burstGapSeconds, preferences.burstHash, mode === 'pair' && !manager && !blocked)
   const pair = useMemo(() => [previous, current].filter(Boolean), [previous, current])
@@ -152,6 +173,7 @@ function App() {
     if (!photo) return photo
     const groups = photo.grouped ?? photo.groupShortcuts ?? photo.groups
     const stage = stageItems.get(photo.id)
+    if (starMode) return { ...photo, starMode: true, stage: undefined, groups: [] }
     if (!groups?.length && !stage) return photo
     return { ...photo, groups, stage }
   }
@@ -224,7 +246,7 @@ function App() {
   useBrowsingKeyboard(workspace, dialog || workspace.stage.recovered, {
     openFolder, openBurst, focusComparison, comparison, toggleInfo, toggleClipping, toggleImmersive, toggleZoom, rotate, openHelp,
   })
-  useAdjacentPreviews(mode === 'pair' && !manager ? photos : [], index, workspace.canOperate)
+  useAdjacentPreviews(mode === 'pair' && !manager ? photos : [], index)
 
   return (
     <div className={immersive && !manager ? 'app-shell app-shell--immersive' : 'app-shell'} onDragOver={(event) => {
@@ -235,9 +257,11 @@ function App() {
           actual={() => setZoom(PIXEL_ZOOM)} showShortcuts={() => setDialog({ kind: 'shortcuts' })} showHelp={openHelp}
           immersive={immersive} toggleImmersive={toggleImmersive} />
         <WorkflowBar workspace={workspace} back={backFolder} groupsOpen={groupsOpen} toggleGroups={() => setGroupsOpen((open) => !open)}
-          showPreferences={() => setDialog({ kind: 'preferences' })} />
+          showPreferences={() => setDialog({ kind: 'preferences' })}
+          showOriginalExport={typeof api?.previewOriginalExport === 'function' ? () => setDialog({ kind: 'original-export' }) : undefined} />
         <ViewControls workspace={workspace} info={showInfo} clipping={showClipping} toggleInfo={toggleInfo}
           toggleClipping={toggleClipping} openBurst={openBurst} focusComparison={focusComparison} rotate={rotate} />
+        {path && starMode && !manager && <StarControls workspace={workspace} />}
       </div>
       {!path && !opening ? (
         <StartGuide workspace={workspace} onOpen={openFolder} onRecent={openRecent} onRemoveRecent={workspace.removeRecentFolder} onHelp={openHelp} />
@@ -251,41 +275,43 @@ function App() {
             groupSize={batch.size} focusId={workspace.batchFocus?.id} drafts={workspace.batchDrafts}
             showInfo={showInfo} showClipping={showClipping} showSharpness={preferences.sharpness && Boolean(batch.scopeKeys)}
             groupPages={batch.scopeKeys?.length > batch.size ? `第 ${batch.number}/${Math.ceil(batch.scopeKeys.length / batch.size)} 页` : undefined}
-            busy={blocked} progress={workspace.progress} canPrevious={workspace.canPreviousBatch}
+            busy={blocked || starBusy} progress={workspace.progress} canPrevious={workspace.canPreviousBatch}
             canNext={workspace.canNextBatch} shortcuts={workspace.shortcuts}
             onSetSize={workspace.setBatchSize} onFocus={workspace.focusBatch}
             onPreviousGroup={() => workspace.browseBatch(-1)} onNextGroup={() => workspace.browseBatch(1)}
             onToggle={(id) => workspace.changeDraft(id, 'keep')} onMarkRemove={(id) => workspace.changeDraft(id, 'remove')}
-            rotations={rotations} onPhotoContextMenu={workspace.showPhotoContextMenu} onKeepOnly={(id) => workspace.commit('move', id)}
-            onFavorite={workspace.favoriteCurrent} onFavoriteSelected={() => workspace.commit('favorite')} onConfirm={() => workspace.commit('move')} />
-          {groupsOpen && !immersive && <div className="batch-group-drawer">
+            rotations={rotations} onPhotoContextMenu={photoContextMenu} onKeepOnly={starMode ? workspace.confirmStarBatch : (id) => workspace.commit('move', id)}
+            onFavorite={workspace.favoriteCurrent} onFavoriteSelected={() => workspace.commit('favorite')}
+            starBatch={starBatch} empty={starMode ? <StarEmpty workspace={workspace} /> : undefined}
+            onConfirm={() => starMode ? workspace.confirmStarBatch() : workspace.commit('move')} />
+          {groupsOpen && !immersive && !starMode && <div className="batch-group-drawer">
             <GroupPanel workspace={workspace} configure={configure} openGroup={openGroup} onClose={() => setGroupsOpen(false)} />
           </div>}
         </main>
       ) : (
-        <main className="workspace-grid">
-          {!immersive && <GroupPanel workspace={workspace} configure={configure} openGroup={openGroup} />}
+        <main className={starMode ? 'workspace-grid workspace-grid--stars' : 'workspace-grid'}>
+          {!immersive && !starMode && <GroupPanel workspace={workspace} configure={configure} openGroup={openGroup} />}
           <div ref={comparison} className="comparison" aria-label="双图预览" tabIndex={0}>
             {current ? (
               <>
                 <Preview side="left" photo={decorate(previous)} zoom={zoom} setZoom={setZoom}
                   pinned={Boolean(pinnedPhotoId)} active={activePane === 'left'} onActivate={() => workspace.activatePane('left')}
                   pinHint={`已锁定参考图 · ${formatShortcut(workspace.shortcuts.pin, navigator.platform)} 解锁`} onReady={workspace.markReferenceReady}
-                  rotation={rotations[previous?.id]} onPhotoContextMenu={workspace.showPhotoContextMenu}
+                  rotation={rotations[previous?.id]} onPhotoContextMenu={photoContextMenu}
                   showInfo={showInfo} showClipping={showClipping} sharpnessRank={sharpnessRanks[previous?.id]} />
                 <Preview key={selection} side="right" photo={decorate(current)} zoom={zoom} setZoom={setZoom}
                   active={activePane === 'right'} onActivate={() => workspace.activatePane('right')}
-                  rotation={rotations[current.id]} onPhotoContextMenu={workspace.showPhotoContextMenu}
+                  rotation={rotations[current.id]} onPhotoContextMenu={photoContextMenu}
                   onReady={workspace.markPreviewReady} showInfo={showInfo} showClipping={showClipping} sharpnessRank={sharpnessRanks[current.id]} />
               </>
-            ) : <FolderPlaceholder opened={Boolean(path)} opening={opening} openSource={openFolder} />}
+            ) : starMode && !opening ? <StarEmpty workspace={workspace} /> : <FolderPlaceholder opened={Boolean(path)} opening={opening} openSource={openFolder} />}
           </div>
           {!immersive && <ThumbnailRail photos={photos} index={index} disabled={blocked} onSelect={workspace.jumpTo}
-            onPhotoContextMenu={workspace.showPhotoContextMenu} pinnedId={pinnedPhotoId || workspace.leftFallbackId} burstMarks={burst.byPhoto} decorate={decorate} />}
+            onPhotoContextMenu={photoContextMenu} pinnedId={pinnedPhotoId || workspace.leftFallbackId} burstMarks={burst.byPhoto} decorate={decorate} />}
         </main>
       )}
       <div className="app-footer">
-        <StageBar workspace={workspace} requestClear={() => setDialog({ kind: 'clear-stage' })} />
+        {!starMode && <StageBar workspace={workspace} requestClear={() => setDialog({ kind: 'clear-stage' })} />}
         <StatusBar workspace={workspace} />
       </div>
       <Notices notices={workspace.notices} dismiss={workspace.dismissNotice} />
@@ -295,6 +321,7 @@ function App() {
       {dialog?.kind === 'groups' && <GroupsDialog initial={workspace.groups} focusShortcut={dialog.focusShortcut} shortcuts={workspace.shortcuts}
         chooseOutputFolder={workspace.chooseOutputFolder} onSave={workspace.saveGroups} onClose={() => setDialog(null)} />}
       {dialog?.kind === 'preferences' && <PreferencesDialog preferences={preferences} onSave={workspace.savePreferences} onClose={() => setDialog(null)} />}
+      {dialog?.kind === 'original-export' && <OriginalExportDialog api={api} onClose={() => setDialog(null)} />}
       {dialog?.kind === 'clear-stage' && <Dialog title="清空暂存" busy={workspace.stageBusy} onClose={() => setDialog(null)}>
         <p className="dialog-body">清空此目录的未提交标记。已提交的变更保留。</p>
         <footer className="dialog-footer dialog-footer--end">

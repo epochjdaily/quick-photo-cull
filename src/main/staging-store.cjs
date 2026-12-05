@@ -3,12 +3,9 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { pathKey } = require('./group-copy.cjs');
 const { sameIdentity } = require('./managed-files.cjs');
+const { applyStageIntent, hasStageIntents, stageActions } = require('../shared/stage-intent.cjs');
 
 const emptySnapshot = Object.freeze({ items: [], recovered: false, canUndo: false });
-
-function hasIntents(item) {
-  return item.markedDelete || item.favorite !== null || item.targets.length > 0;
-}
 
 function orderedTargets(targets) {
   return targets.map(({ shortcut }) => shortcut);
@@ -91,23 +88,11 @@ class StagingStore {
         const key = identity.relativeName;
         state.ids?.set(key, identity.id);
         const before = state.items.get(key);
-        const next = before ? { ...before, targets: [...before.targets] } : {
+        const current = before ?? {
           identity, relativeName: key, markedDelete: false, favorite: null, targets: [],
         };
-        if (action === 'delete') next.markedDelete = force ?? !next.markedDelete;
-        if (action === 'favorite') {
-          const original = Boolean(next.identity.favorite);
-          const desired = force || !(next.favorite ?? original);
-          next.favorite = desired === original ? null : desired;
-        }
-        if (action === 'group') {
-          const existing = next.targets.findIndex(({ shortcut }) => shortcut === target.shortcut);
-          if (existing >= 0) next.targets.splice(existing, 1);
-          else next.targets.push(target);
-        }
-        if (!before && !hasIntents(next)) continue;
-        if (before && before.markedDelete === next.markedDelete && before.favorite === next.favorite &&
-          before.targets.length === next.targets.length && before.targets.every((entry, index) => entry === next.targets[index])) continue;
+        const next = applyStageIntent(current, { action, target, force }, current.identity.favorite);
+        if (next === current) continue;
         changes.push({ key, before: before ?? null });
         next.updatedAt = Date.now();
         this.#set(state, key, next);
@@ -181,28 +166,24 @@ class StagingStore {
         }
         onProgress({ done: index + 1, total: entries.length });
       }
-      return { ...result, stage: this.#snapshot(state) };
+      return { ...result, stage: await this.#snapshot(state) };
     });
   }
 
-  async #actions({ id, action, shortcut, ids, keepIds, batchAction } = {}) {
+  async #actions(request = {}) {
+    const { action, ids, keepIds, batchAction } = request;
     if (action === 'batch') {
       if (!Array.isArray(ids) || ids.length === 0 || ids.length > 6 || new Set(ids).size !== ids.length ||
           !Array.isArray(keepIds) || keepIds.length === 0 || keepIds.some((key) => !ids.includes(key)) ||
           !['move', 'favorite'].includes(batchAction)) throw new Error('请先勾选本组要保留的照片。');
-      const keep = new Set(keepIds);
-      const favorite = batchAction === 'favorite';
-      const targets = favorite ? ids.filter((key) => keep.has(key)) : ids;
-      return Promise.all(targets.map(async (key) => ({
-        identity: await this.#service.getStageIdentity(key), force: favorite || !keep.has(key),
-        action: favorite ? 'favorite' : 'delete',
-      })));
-    }
-    if (!['delete', 'favorite', 'group'].includes(action)) throw new Error('无法识别这项暂存操作。');
-    const [identity, target] = await Promise.all([
-      this.#service.getStageIdentity(id), action === 'group' ? this.#service.getStageGroupTarget(shortcut) : null,
-    ]);
-    return [{ identity, action, target: target && { ...target, shortcut } }];
+    } else if (!['delete', 'favorite', 'group'].includes(action)) throw new Error('无法识别这项暂存操作。');
+    return Promise.all(stageActions(request).map(async ({ id, shortcut, action: intent, force }) => {
+      const [identity, target] = await Promise.all([
+        this.#service.verifyStageIdentity?.(id) ?? this.#service.getStageIdentity(id),
+        intent === 'group' ? this.#service.getStageGroupTarget(shortcut) : null,
+      ]);
+      return { identity, action: intent, force, target: target && { ...target, shortcut } };
+    }));
   }
 
   #requireRecoveryChoice(state) {
@@ -210,26 +191,41 @@ class StagingStore {
   }
 
   #set(state, key, item) {
-    if (item && hasIntents(item)) state.items.set(key, item);
+    if (item && hasStageIntents(item)) state.items.set(key, item);
     else state.items.delete(key);
   }
 
-  #snapshot(state) {
-    const ids = state.ids ??= new Map(this.#service.getSessionPhotos().map((photo) => [keyFor(photo), photo.id]));
+  async #snapshot(state) {
+    const items = [];
+    if (state.items.size) {
+      const ids = state.ids ??= new Map(this.#service.getSessionPhotos().map((photo) => [keyFor(photo), photo.id]));
+      const pending = [...state.items.values()];
+      for (let index = 0; index < pending.length; index += 12) {
+        items.push(...await Promise.all(pending.slice(index, index + 12).map((item) => this.#snapshotItem(item, ids.get(item.relativeName)))));
+      }
+    }
     return {
-      items: [...state.items.values()].map((item) => {
-        const id = ids.get(item.relativeName);
-        let matching = false;
-        if (id) {
-          try { matching = sameStagedPhoto(item.identity, this.#service.getStageIdentity(id)); } catch { /* Missing or changed during the scan. */ }
-        }
-        return { id: matching ? id : item.identity.id, relativeName: item.relativeName, markedDelete: item.markedDelete,
-          markedFavorite: item.favorite === true, favorite: item.favorite, groups: orderedTargets(item.targets), updatedAt: item.updatedAt };
-      }),
+      items,
       recovered: state.recovered,
       canUndo: state.history.length > 0,
       warning: state.warning,
     };
+  }
+
+  async #snapshotItem(item, id) {
+    let matching = false;
+    if (id) {
+      try {
+        matching = sameStagedPhoto(item.identity, this.#service.getStageIdentity(id));
+      } catch {
+        // A first open may not have snapshotted this row, but the journal identifies it independently.
+        try {
+          matching = (await this.#service.resolveStagedPhoto(item.relativeName, item.identity, id)).id === id;
+        } catch { /* Missing or changed during the scan. */ }
+      }
+    }
+    return { id: matching ? id : item.identity.id, relativeName: item.relativeName, markedDelete: item.markedDelete,
+      markedFavorite: item.favorite === true, favorite: item.favorite, groups: orderedTargets(item.targets), updatedAt: item.updatedAt };
   }
 
   async #file(folder) {

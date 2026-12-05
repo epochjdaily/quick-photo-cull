@@ -1,3 +1,5 @@
+import { compareViewPhotos } from '../shared/workspace-view.js'
+
 const nameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
 export const EMPTY_BATCH = { start: 0, size: 4, number: 1, focusKey: '', drafts: {}, onlyKeys: null, visited: {}, scopeKeys: null }
@@ -7,8 +9,25 @@ export function photoKey(photo) {
   return photo?.path || photo?.name || ''
 }
 
+export function batchContext({ batch, photos }) {
+  return { ...batch, startKey: photoKey(photos[batch.start]) }
+}
+
+export function positionBatch(state, context) {
+  const { startKey, start, ...values } = context
+  const exact = state.photos.findIndex((photo) => photoKey(photo) === startKey)
+  return { ...state.batch, ...values, start: exact < 0 ? Math.min(start, Math.max(0, state.photos.length - 1)) : exact }
+}
+
 function relativeName(photo) {
   return photo?.relativeName || photo?.name || ''
+}
+
+export function nextSortedPhoto(photos, anchor, view) {
+  if (!anchor || !photos.length) return null
+  const current = photos.find((photo) => photo.id === anchor.id)
+  if (current) return current
+  return photos.find((photo) => compareViewPhotos(photo, anchor, view) > 0) ?? photos.at(-1)
 }
 
 export function getBatchPhotos(photos, batch) {
@@ -163,12 +182,14 @@ export function replacePhotos(state, photos, preferredPair) {
   const next = reopenPosition(photos, rememberPosition(state))
   const index = preferredPair ? adjacentIndex(state.photos, state.index, photos, photoKey(preferredPair)) : next.index
   const reference = updateReference(state, photos, index)
+  const previousPhoto = state.photos[state.index]
+  const currentPhoto = photos[reference.index]
   return {
     ...state,
     ...next,
     ...reference,
     photos,
-    selection: state.selection + Number(state.photos[state.index]?.id !== photos[reference.index]?.id),
+    selection: state.selection + Number(previousPhoto?.id !== currentPhoto?.id || previousPhoto?.url !== currentPhoto?.url),
   }
 }
 
