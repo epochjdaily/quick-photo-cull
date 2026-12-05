@@ -10,7 +10,7 @@ async function fixture(t, sources) {
   const source = path.join(root, 'source');
   const service = new PhotoService({ dataDir: path.join(root, 'data') });
   t.after(async () => {
-    await service.flushPositions();
+    await Promise.all([service.flushPositions(), service.flushRatings()]);
     await fs.rm(root, { recursive: true, force: true });
   });
   await fs.mkdir(source);

@@ -1,6 +1,4 @@
-import { compareViewPhotos } from '../shared/workspace-view.js'
-
-const nameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+import { comparePhotoNames, compareViewPhotos } from '../shared/workspace-view.js'
 
 export const EMPTY_BATCH = { start: 0, size: 4, number: 1, focusKey: '', drafts: {}, onlyKeys: null, visited: {}, scopeKeys: null }
 export const EMPTY_REFERENCE = { pinnedPhotoId: null, activePane: 'right', leftFallbackId: null }
@@ -201,7 +199,8 @@ export function mergePhotos(state, { restored = [], removed = [], favorites = []
   if (restored.length) {
     const existing = new Set(photos.map(photoKey))
     photos.push(...restored.filter((photo) => !existing.has(photoKey(photo))))
-    photos.sort((a, b) => nameOrder.compare(relativeName(a), relativeName(b)) || relativeName(a).localeCompare(relativeName(b)))
+    // Restored photos use the same name order and tie-breaker as the main process.
+    photos.sort((a, b) => comparePhotoNames(relativeName(a), relativeName(b)))
   }
 
   return replacePhotos(state, photos, preferredPair)

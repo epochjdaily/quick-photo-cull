@@ -311,7 +311,7 @@ function App() {
         </main>
       )}
       <div className="app-footer">
-        {!starMode && <StageBar workspace={workspace} requestClear={() => setDialog({ kind: 'clear-stage' })} />}
+        <StageBar workspace={workspace} requestClear={() => setDialog({ kind: 'clear-stage' })} />
         <StatusBar workspace={workspace} />
       </div>
       <Notices notices={workspace.notices} dismiss={workspace.dismissNotice} />

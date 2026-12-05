@@ -393,6 +393,12 @@ test('desktop opens a real drop and resumes staged culling with a pinned referen
     await page.keyboard.press('z');
     await page.getByText('待移入最近删除 1 张', { exact: true }).waitFor();
     await verifyCurrent(page, 'E.jpg');
+    await page.getByRole('button', { name: '星级选片', exact: true }).click();
+    await page.getByText('还有 3 项待提交，返回文件管理执行。', { exact: true }).waitFor();
+    await page.keyboard.press(commitKey);
+    await page.getByRole('button', { name: '返回文件管理', exact: true }).click();
+    await page.getByText('待移入最近删除 1 张', { exact: true }).waitFor();
+    await verifyCurrent(page, 'E.jpg');
     await verifyBytes(path.join(source, 'D.jpg'), bytes[3]);
     await assert.rejects(fs.stat(path.join(output, 'export', 'D.jpg')), { code: 'ENOENT' });
     await page.keyboard.press(undoKey);

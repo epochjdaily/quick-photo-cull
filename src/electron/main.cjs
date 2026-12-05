@@ -10,7 +10,7 @@ const { extractRawPreview, isRawFile } = require('../main/raw-preview.cjs');
 const { readPhotoMetadata } = require('../main/photo-metadata.cjs');
 const { pathKey } = require('../main/group-copy.cjs');
 const { canonicalDirectory } = require('../main/source-history.cjs');
-const { watchPhotoFolder } = require('../main/folder-watch.cjs');
+const { mergeWatchChanges, watchPhotoFolder } = require('../main/folder-watch.cjs');
 const { runOriginalExport } = require('../main/original-export.cjs');
 
 const previewScheme = 'photo-preview';
@@ -91,6 +91,10 @@ function registerHandlers(service, staging, cache) {
   let refreshing = false;
   let stopWatching;
   let watchedKey;
+  let watchedFolder;
+  let watchedChanges;
+  let watchGeneration = 0;
+  let watchFailed = false;
   let exportPreview;
   let exportJob;
 
@@ -137,16 +141,23 @@ function registerHandlers(service, staging, cache) {
     return true;
   }
 
-  function updateWatch(window) {
+  function updateWatch(window, retry = false) {
     const options = activeFolder && service.getWatchOptions();
-    const key = options && JSON.stringify([activeFolder, options.includeSubdirectories, options.exclude]);
-    if (key === watchedKey) return;
+    const key = options && JSON.stringify([activeFolder, options.includeSubdirectories, options.maxDepth, options.pairRawWithJpg, options.exclude]);
+    if (key === watchedKey && !(retry && watchFailed)) return;
+    const generation = ++watchGeneration;
     stopWatching?.();
+    if (watchedFolder !== activeFolder) watchedChanges = undefined;
+    else if (watchedChanges !== undefined) watchedChanges = null;
     watchedKey = key;
+    watchedFolder = activeFolder;
+    watchFailed = false;
     stopWatching = options && watchPhotoFolder(activeFolder, options, (event) => {
-      if (!quitting && event.path === activeFolder) {
-        if (event.warning) watchedKey = undefined;
-        progress(window, 'photos:directory-changed')(event);
+      if (!quitting && watchGeneration === generation && event.path === activeFolder) {
+        watchedChanges = mergeWatchChanges(watchedChanges, event.changes);
+        if (event.warning) watchFailed = true;
+        progress(window, 'photos:directory-changed')({ path: event.path, warning: event.warning,
+          refresh: event.changes !== undefined });
       }
     });
   }
@@ -171,7 +182,7 @@ function registerHandlers(service, staging, cache) {
       if (activeFolder !== opened.path) exportPreview = undefined;
       activeFolder = opened.path;
       openedFolders.add(opened.path);
-      updateWatch(window);
+      updateWatch(window, true);
       return await folderSnapshot(opened, selectedPath);
     } finally {
       opening = false;
@@ -189,13 +200,20 @@ function registerHandlers(service, staging, cache) {
     }
   }
 
-  async function refreshFolder(window) {
+  async function refreshFolder(window, request) {
     if (!activeFolder || opening || refreshing) return null;
+    const changes = watchedChanges;
+    const automatic = request?.watched === true;
+    if (automatic && changes === undefined) return null;
+    watchedChanges = undefined;
     refreshing = true;
     try {
-      const snapshot = await service.refreshFolder();
-      updateWatch(window);
+      const snapshot = await service.refreshFolder(automatic ? changes : undefined);
+      updateWatch(window, !automatic);
       return await folderSnapshot(snapshot);
+    } catch (error) {
+      if (changes !== undefined) watchedChanges = null;
+      throw error;
     } finally {
       refreshing = false;
     }
@@ -283,7 +301,7 @@ function registerHandlers(service, staging, cache) {
     'open-recent-folder': (window, directory) => openRecentFolder(window, directory),
     'remove-recent-folder': (_window, directory) => service.removeRecentFolder(directory),
     'remember-position': (_window, position) => service.rememberPosition(position),
-    'refresh-folder': (window) => refreshFolder(window),
+    'refresh-folder': (window, request) => refreshFolder(window, request),
     'open-dropped': async (window, dropped) => {
       if (typeof dropped !== 'string' || !path.isAbsolute(dropped)) throw new Error('请从文件管理器拖入照片或文件夹。');
       const known = await realpath(dropped);
@@ -389,14 +407,18 @@ function registerHandlers(service, staging, cache) {
       }
     });
   }
-  return { confirmLeave, async flushPositions(window) {
+  return { confirmLeave, async flushPendingData(window) {
     const position = await closingPosition(window);
     if (position) await service.rememberPosition(position);
-    await service.flushPositions();
+    await Promise.all([service.flushPositions(), service.flushRatings()]);
   }, closeFolder: () => {
     stopWatching?.();
     stopWatching = undefined;
     watchedKey = undefined;
+    watchedFolder = undefined;
+    watchedChanges = undefined;
+    watchGeneration++;
+    watchFailed = false;
     activeFolder = undefined;
     exportPreview = undefined;
     openedFolders.clear();
@@ -439,7 +461,7 @@ function requestExit(window, quitApplication) {
   exitRequest = (async () => {
     await Promise.allSettled([...pendingWrites]);
     if (runtime && !await runtime.confirmLeave(window, true)) return;
-    await runtime?.flushPositions(window);
+    await runtime?.flushPendingData(window);
     if (quitApplication) {
       exitApproved = true;
       app.quit();
@@ -448,7 +470,7 @@ function requestExit(window, quitApplication) {
       window.close();
     }
   })().catch((error) => {
-    dialog.showErrorBox('暂存操作未完成', error.message);
+    dialog.showErrorBox('保存未完成', error.message);
   }).finally(() => {
     exitRequest = undefined;
     if (!exitApproved) quitting = false;
@@ -519,7 +541,8 @@ if (!app.requestSingleInstanceLock()) {
       Menu.setApplicationMenu(null);
     }
     const dataDir = app.getPath('userData');
-    const service = new PhotoService({ dataDir, trashItem: (filePath) => shell.trashItem(filePath) });
+    const service = new PhotoService({ dataDir, trashItem: (filePath) => shell.trashItem(filePath),
+      onRatingSaveError: (error) => dialog.showErrorBox('星级保存未完成', error.message) });
     let sharp;
     try {
       sharp = require('sharp');

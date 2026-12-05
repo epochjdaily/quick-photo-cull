@@ -9,9 +9,10 @@ const { SettingsStore, sourceSettings } = require('./settings-store.cjs');
 const { copyAsset, pathKey, probe, resolveGroupDirectory, validateGroupConfig } = require('./group-copy.cjs');
 const { MANAGED, fileIdentity, fingerprint, identityAt, matchesFingerprint, sameIdentity } = require('./managed-files.cjs');
 const { ManagedLibrary, managedEntry, media } = require('./managed-library.cjs');
-const { assetFiles, filesForFormat, formatFor, scanAssets, verifyAsset, verifyMember } = require('./photo-assets.cjs');
-const { commitRatings, emptyRating, memberRatingKeys, memberRatings, ratingCounts,
+const { assetFiles, filesForFormat, formatFor, scanAssets, scanLeafAssets, verifyAsset, verifyMember } = require('./photo-assets.cjs');
+const { emptyRating, memberRatingKeys, memberRatings, ratingCounts,
   restoreRating, sameRating, updatedRating, validateRatingChanges } = require('./photo-ratings.cjs');
+const { RatingStore } = require('./rating-store.cjs');
 const { readPhotoMetadata } = require('./photo-metadata.cjs');
 const { prepareOriginalExport } = require('./original-export.cjs');
 const { isRawFile } = require('./raw-preview.cjs');
@@ -87,8 +88,13 @@ function sameAsset(current, earlier) {
   ));
 }
 
+function scanScope({ includeSubdirectories, maxDepth = 5, pairRawWithJpg, exclude }) {
+  return JSON.stringify([includeSubdirectories, maxDepth, pairRawWithJpg, exclude.map(pathKey).sort()]);
+}
+
 class PhotoService {
   #store;
+  #ratings;
   #library;
   #sourceHistory;
   #platform;
@@ -99,9 +105,10 @@ class PhotoService {
   #previewVerifications = new WeakMap();
   #ratingHistories = new Map();
 
-  constructor({ dataDir, trashItem, platform = process.platform }) {
+  constructor({ dataDir, trashItem, platform = process.platform, onRatingSaveError }) {
     this.#platform = platform;
     this.#store = new SettingsStore(dataDir, platform);
+    this.#ratings = new RatingStore(dataDir, this.#store, { onSaveError: onRatingSaveError });
     this.#library = new ManagedLibrary(this.#store, trashItem);
     this.#sourceHistory = new SourceHistory(this.#store);
   }
@@ -154,10 +161,9 @@ class PhotoService {
       if (!targets.length) return { ...await this.#ratingDelta(session, []), changedRatingIds: [] };
       if (!await isKnownDirectory(session.path)) throw new Error('原文件夹已不可用，请重新选择。');
       await mapBounded(targets, ({ photo }) => this.#verifyReadyAsset(photo));
-      const saved = this.#library.source(session.path).ratings;
       const records = targets.flatMap(({ photo, state }) => memberRatings(photo, state));
-      const earlier = records.map(({ key }) => ({ key, record: saved?.[key] }));
-      const ratings = await commitRatings(this.#store, session.path, records);
+      const { ratings, earlier } = await this.#ratings.update(session.path, records);
+      if (!earlier.length) return { ...await this.#ratingDelta(session, []), changedRatingIds: [] };
       const changedRatingIds = this.#applySavedRatings(session, ratings, records);
       const history = this.#ratingHistories.get(session.path) ?? [];
       history.push(earlier);
@@ -171,7 +177,7 @@ class PhotoService {
       const history = this.#ratingHistories.get(session.path);
       const earlier = history?.at(-1);
       if (!earlier) return { ...await this.#ratingDelta(session, []), ratingUndoIds: [] };
-      const ratings = await commitRatings(this.#store, session.path, earlier);
+      const { ratings } = await this.#ratings.update(session.path, earlier);
       history.pop();
       const ratingUndoIds = this.#applySavedRatings(session, ratings, earlier);
       return { ...await this.#ratingDelta(session, ratingUndoIds), ratingUndoIds };
@@ -287,6 +293,10 @@ class PhotoService {
     return this.#sourceHistory.flush();
   }
 
+  flushRatings() {
+    return this.#ratings.flush();
+  }
+
   getStageIdentity(id) {
     const photo = this.#findPhoto(id);
     const files = assetFiles(photo).map((part) => {
@@ -372,7 +382,9 @@ class PhotoService {
   async openFolder(folderPath, { known = false, selectedPath } = {}) {
     if (typeof folderPath !== 'string' || !path.isAbsolute(folderPath)) throw new Error('请选择有效的源文件夹。');
     const openVersion = ++this.#openVersion;
-    const [selected] = await Promise.all([canonicalDirectory(folderPath), this.#store.read(), this.flushPositions()]);
+    const previousFolder = this.#session?.path;
+    const ratingWrite = previousFolder && this.#enqueue(previousFolder, () => this.#ratings.flush(previousFolder));
+    const [selected] = await Promise.all([canonicalDirectory(folderPath), this.#store.read(), this.flushPositions(), ratingWrite]);
     if (!selected || (known && pathKey(selected) !== pathKey(folderPath))) throw new Error('原文件夹已不可用，请重新选择。');
     const parent = path.dirname(selected);
     const parentState = this.#library.source(parent);
@@ -393,12 +405,13 @@ class PhotoService {
     });
   }
 
-  async refreshFolder() {
+  async refreshFolder(changes) {
     const previous = this.#currentSession();
     return this.#enqueue(previous.path, async () => {
       if (previous !== this.#session) throw new Error('文件夹已切换。');
       if (!await isKnownDirectory(previous.path)) throw new Error('原文件夹已不可用，请重新选择。');
-      const { snapshot, session } = await this.#scanFolder(previous.path, { previous, managedView: previous.managedView });
+      const scoped = Array.isArray(changes) ? await this.#scanLeafFolder(previous, changes) : null;
+      const { snapshot, session } = scoped ?? await this.#scanFolder(previous.path, { previous, managedView: previous.managedView });
       const recentFolders = await this.#sourceHistory.list();
       if (previous !== this.#session) throw new Error('文件夹已切换。');
       this.#session = session;
@@ -427,19 +440,58 @@ class PhotoService {
     const warnings = await this.#library.recover(folder);
     const preferences = normalizePreferences(this.#store.current.preferences);
     const groups = this.#library.source(folder).groups;
-    const assets = await scanAssets(folder, this.#scanOptions(preferences, groups), compareNames);
+    const options = this.#scanOptions(preferences, groups);
+    const assets = await scanAssets(folder, options, compareNames);
     const source = this.#library.source(folder);
-    const savedRatings = source.ratings ?? {};
+    const savedRatings = await this.#ratings.read(folder);
     const restoredPaths = (this.#histories.get(folder) ?? []).flatMap(({ action }) =>
       action?.kind === 'restore' ? action.items.map(({ photo }) => photo.path) : []);
     const recordedPaths = new Set([...source.favorites.map((name) => path.join(folder, name)),
       ...source.favoriteCopies.map((item) => item.originalPath), ...(source.groupCopies ?? []).map((item) => item.originalPath),
       ...restoredPaths].map(pathKey));
-    const previousByPath = new Map([...(previous?.photos.values() ?? [])].map((photo) => [pathKey(photo.path), photo]));
     const photos = assets.map(({ file, companions }) => this.#newPhoto(folder, file, undefined, companions));
     const eager = previous ? photos : photos.filter((photo) => recordedPaths.has(pathKey(photo.path)) ||
-      memberRatingKeys(photo).some((key) => Object.hasOwn(savedRatings, key)));
-    await mapBounded(eager, async (photo) => {
+      memberRatingKeys(photo).some((key) => savedRatings.has(key)));
+    await this.#verifyScannedPhotos(eager, previous?.photos.values() ?? [], savedRatings);
+    const byName = new Map(photos.map((photo) => [path.relative(folder, photo.path), photo]));
+    warnings.push(...await this.#migrateFavorites(folder, byName));
+    const current = this.#library.source(folder);
+    await this.#loadScannedMarkers(folder, photos, current);
+
+    const saved = this.#sourceHistory.get(folder);
+    const view = previous?.view ?? mergedView(defaultView, saved.view);
+    const session = { path: folder, photos: new Map(photos.map((photo) => [photo.id, photo])), scanScope: scanScope(options),
+      view: validView(view) ? view : { ...defaultView }, managedView };
+    const snapshot = await this.#scannedSnapshot(session, current.groups, preferences, warnings, selectedPath);
+    if (!previous && !managedView) await this.#warmStart(session, snapshot, selectedPath);
+    return { snapshot, session };
+  }
+
+  async #scanLeafFolder(previous, changes) {
+    const folder = previous.path;
+    const preferences = normalizePreferences(this.#store.current.preferences);
+    const source = this.#library.source(folder);
+    const options = this.#scanOptions(preferences, source.groups);
+    if (!options.watchFolder || previous.managedView || previous.scanScope !== scanScope(options) ||
+        source.pendingMoves.length || source.favorites.length) return null;
+    const changed = await scanLeafAssets(folder, options, changes, previous.photos.values(), compareNames).catch(() => null);
+    if (!changed) return null;
+
+    const photos = changed.assets.map(({ file, companions }) => this.#newPhoto(folder, file, undefined, companions));
+    const savedRatings = await this.#ratings.read(folder);
+    await this.#verifyScannedPhotos(photos, changed.affected, savedRatings);
+    await this.#loadScannedMarkers(folder, photos, source);
+    const affected = new Set(changed.affected.map((photo) => photo.id));
+    const all = [...previous.photos.values()].filter((photo) => !affected.has(photo.id)).concat(photos);
+    all.sort((first, second) => compareNames(path.relative(folder, first.path), path.relative(folder, second.path)));
+    const session = { ...previous, photos: new Map(all.map((photo) => [photo.id, photo])) };
+    const snapshot = await this.#scannedSnapshot(session, source.groups, preferences, []);
+    return { snapshot, session };
+  }
+
+  async #verifyScannedPhotos(photos, previous, savedRatings) {
+    const previousByPath = new Map([...previous].map((photo) => [pathKey(photo.path), photo]));
+    await mapBounded(photos, async (photo) => {
       await verifyAsset(photo).catch(() => {});
       Object.assign(photo, restoreRating(photo, savedRatings));
       const earlier = previousByPath.get(pathKey(photo.path));
@@ -450,9 +502,9 @@ class PhotoService {
         for (const [index, part] of assetFiles(photo).entries()) part.capturedAt = oldParts[index].capturedAt;
       }
     });
-    const byName = new Map(photos.map((photo) => [path.relative(folder, photo.path), photo]));
-    warnings.push(...await this.#migrateFavorites(folder, byName));
-    const current = this.#library.source(folder);
+  }
+
+  async #loadScannedMarkers(folder, photos, current) {
     const legacy = new Set(current.favorites);
     const favoritesByPath = new Map();
     for (const favorite of current.favoriteCopies) {
@@ -460,8 +512,8 @@ class PhotoService {
       if (!favoritesByPath.has(key)) favoritesByPath.set(key, []);
       favoritesByPath.get(key).push(favorite.originalFingerprint);
     }
-    for (const [name, photo] of byName) {
-      const pending = legacy.has(name);
+    for (const photo of photos) {
+      const pending = legacy.has(path.relative(folder, photo.path));
       const fingerprints = favoritesByPath.get(pathKey(photo.path)) ?? [];
       photo.favorite = pending || fingerprints.some((item) => identityAt(photo.identity, item));
       photo.favoritePending = pending;
@@ -482,15 +534,12 @@ class PhotoService {
         }
       }
     });
+  }
 
-    const saved = this.#sourceHistory.get(folder);
-    const view = previous?.view ?? mergedView(defaultView, saved.view);
-    const session = { path: folder, photos: new Map(photos.map((photo) => [photo.id, photo])),
-      view: validView(view) ? view : { ...defaultView }, managedView };
-    const snapshot = { ...await this.#viewSnapshot(session, session.view, selectedPath), groups: structuredClone(current.groups),
-      shortcuts: { ...this.#store.current.shortcuts }, preferences, managedView, warnings, undo: this.#undoState(folder) };
-    if (!previous && !managedView) await this.#warmStart(session, snapshot, selectedPath);
-    return { snapshot, session };
+  async #scannedSnapshot(session, groups, preferences, warnings, selectedPath) {
+    return { ...await this.#viewSnapshot(session, session.view, selectedPath), groups: structuredClone(groups),
+      shortcuts: { ...this.#store.current.shortcuts }, preferences, managedView: session.managedView, warnings,
+      undo: this.#undoState(session.path) };
   }
 
   async #warmStart(session, { photos, resume, view }, selectedPath) {
@@ -904,12 +953,13 @@ class PhotoService {
 
   async #restoreItems(folder, items) {
     const result = { restored: [], failed: [], items: [], remaining: [] };
+    const savedRatings = await this.#ratings.read(folder);
     for (const { record, photoId } of items) {
       try {
         const moved = await this.#library.restore(folder, record);
         const photo = this.#newPhoto(folder, moved.path, photoId, moved.members?.slice(1).map((part) => part.to));
         await verifyAsset(photo);
-        Object.assign(photo, restoreRating(photo, this.#library.source(folder).ratings));
+        Object.assign(photo, restoreRating(photo, savedRatings));
         photo.lineageId = record.lineageId ?? record.id;
         photo.favorite = Boolean(await this.#library.favoriteFor(folder, photo));
         const { groups, groupCopies = [] } = this.#library.source(folder);

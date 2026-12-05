@@ -1,12 +1,13 @@
 :root {
   color-scheme: dark;
   font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
-  color: #f0f0ef;
+  color: var(--text);
   background: #151617;
   font-synthesis: none;
   --chrome: #1e2021;
   --rail: #1a1c1d;
   --surface: #151617;
+  --text: #f0f0ef;
   --button: #2b2d2e;
   --button-hover: #363839;
   --line: #353738;
@@ -433,6 +434,7 @@ kbd { display: inline-flex; width: max-content; max-width: 100%; align-items: ce
 .group-state--staged { font-size: 11px; white-space: nowrap; }
 .app-footer { min-width: 0; }
 .stage-bar { min-height: 51px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; padding: 6px 18px; background: #2a2521; border-top: 1px solid #644d38; }
+.stage-hint { padding: 6px 18px; background: var(--chrome); border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
 .stage-summary, .stage-buttons { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 16px; }
 .stage-summary { font-size: 13px; color: #f3dfc8; }
 .stage-summary progress { width: 125px; accent-color: var(--accent); }

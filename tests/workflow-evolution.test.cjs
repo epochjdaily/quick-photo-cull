@@ -2,8 +2,9 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
   candidateIndex, EMPTY_BATCH, EMPTY_REFERENCE, findScopePage, getBatchPhotos, pinCurrentReference,
-  promoteReference, replacePhotos,
+  mergePhotos, promoteReference, replacePhotos,
 } = require('../src/renderer/workspace-position.js');
+const { comparePhotoNames } = require('../src/shared/workspace-view.cjs');
 const { EMPTY_STAGE, burstMembership, burstNeighbors, predictStageChange, stageSummary } = require('../src/renderer/workflow.js');
 
 function photo(id, favorite = false) {
@@ -35,6 +36,14 @@ test('burst page membership survives removing files from an earlier page', () =>
   assert.deepEqual(getBatchPhotos(remaining, batch).map((item) => item.id), ['d', 'f', 'g']);
   assert.deepEqual(findScopePage(remaining, batch, 1).photos.map((item) => item.id), ['h', 'i']);
   assert.equal(findScopePage(remaining, batch, -1), null);
+});
+
+test('restored photos sort with the main process collation and name tie-breaker', () => {
+  const photos = ['阿2', 'a10', 'a2', 'A2'].map((id) => photo(id));
+  const state = { ...EMPTY_REFERENCE, photos, index: 0, selection: 0, batch: EMPTY_BATCH, mode: 'pair' };
+  const restored = [photo('波1'), photo('阿10')];
+  const names = mergePhotos(state, { restored }).photos.map((entry) => entry.name);
+  assert.deepEqual(names, [...photos, ...restored].map((entry) => entry.name).sort(comparePhotoNames));
 });
 
 test('optimistic stage intent toggles groups and existing favorites independently', () => {

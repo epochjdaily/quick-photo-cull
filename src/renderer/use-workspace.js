@@ -385,7 +385,7 @@ export function useWorkspace(api, defaults) {
     refreshLock.current = true
     setRefreshing(true)
     try {
-      const refreshed = await api.refreshFolder()
+      const refreshed = await api.refreshFolder(automatic ? { watched: true } : undefined)
       if (!refreshed?.photos || activePath.current !== source) return false
       if (projection === viewRequest.current) {
         const previousView = viewOptionsCurrent.current
@@ -424,8 +424,9 @@ export function useWorkspace(api, defaults) {
     const stop = api.onDirectoryChanged((event) => {
       if (event.path !== path) return
       if (event.warning) notify(event.warning)
-      else schedule()
+      if (!event.warning || event.refresh) schedule()
     })
+    schedule()
     return () => { stop?.(); window.clearTimeout(timer) }
   }, [api, path, manager?.kind, preferences.watchFolder])
 

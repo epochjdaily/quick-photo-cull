@@ -58,10 +58,18 @@ async function availablePath(directory, filename) {
 async function copyExclusive(from, to) {
   try {
     await fs.link(from, to);
+    return 'link';
   } catch (error) {
     if (!unavailableHardLink.has(error.code)) throw error;
     await fs.copyFile(from, to, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+    return 'copy';
   }
 }
 
-module.exports = { MANAGED, availablePath, copyExclusive, ensureManagedDirectory, fileIdentity, fingerprint, identityAt, matchesFingerprint, sameIdentity };
+async function matchesLinkedIdentity(from, to, expected) {
+  const [source, destination] = await Promise.all([probe(from), probe(to)]);
+  return source?.ino > 0n && identityAt(source, expected) && identityAt(destination, expected);
+}
+
+module.exports = { MANAGED, availablePath, copyExclusive, ensureManagedDirectory, fileIdentity, fingerprint, identityAt,
+  matchesFingerprint, matchesLinkedIdentity, sameIdentity };

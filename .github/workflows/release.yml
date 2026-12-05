@@ -69,6 +69,13 @@ jobs:
           apps=(release/mac*/QuickPhotoCull.app)
           export QUICK_CULL_ELECTRON_EXECUTABLE="$PWD/${apps[0]}/Contents/MacOS/QuickPhotoCull"
           npm run test:desktop
+      - name: Exercise packaged Windows app
+        if: matrix.platform == 'win'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $env:QUICK_CULL_ELECTRON_EXECUTABLE = (Resolve-Path -LiteralPath 'release/win-unpacked/QuickPhotoCull.exe').Path
+          npm run test:desktop
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quick-photo-cull-${{ matrix.platform }}-${{ matrix.arch }}

@@ -267,9 +267,10 @@ test('folder watch coalesces rapid photo changes and ignores independent sidecar
   const timeout = new AbortController();
   const signal = await Promise.race([firstSignal.promise, wait(2000, null, { signal: timeout.signal })]);
   timeout.abort();
-  assert.deepEqual(signal, { path: source });
+  assert.equal(signal.path, source);
+  assert.deepEqual(signal.changes.toSorted(), ['1.jpg', '2.CR3', '3.webp']);
   await wait(150);
-  assert.deepEqual(events, [{ path: source }]);
+  assert.deepEqual(events, [signal]);
 });
 
 test('opens supported direct children in natural order and remembers source-specific groups and favorites', async (t) => {

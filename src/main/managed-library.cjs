@@ -3,7 +3,8 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { copyAsset, numberedName, pathKey, probe } = require('./group-copy.cjs');
 const { sourceSettings } = require('./settings-store.cjs');
-const { MANAGED, availablePath, copyExclusive, ensureManagedDirectory, fingerprint, identityAt, matchesFingerprint, sameIdentity } = require('./managed-files.cjs');
+const { MANAGED, availablePath, copyExclusive, ensureManagedDirectory, fingerprint, identityAt, matchesFingerprint,
+  matchesLinkedIdentity, sameIdentity } = require('./managed-files.cjs');
 const { assetFiles, ensureSourceParent, formatFor, relativeIn, verifyAsset, verifyMember } = require('./photo-assets.cjs');
 
 function within(file, directory) {
@@ -338,8 +339,9 @@ class ManagedLibrary {
 
   async #relocate(parts, journal = async () => {}) {
     for (const part of parts) {
-      await copyExclusive(part.from, part.to);
-      part.fingerprint = await fingerprint(part.to);
+      const method = await copyExclusive(part.from, part.to);
+      const sameFile = method === 'link' && await matchesLinkedIdentity(part.from, part.to, part.originalFingerprint);
+      part.fingerprint = sameFile ? part.originalFingerprint : await fingerprint(part.to);
       if (part.fingerprint.hash !== part.originalFingerprint.hash || part.fingerprint.size !== part.originalFingerprint.size) {
         throw new Error(`目标内容与原照片不一致：${part.to}`);
       }

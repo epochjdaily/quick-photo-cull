@@ -2,7 +2,6 @@ const path = require('node:path');
 const { pathKey } = require('./group-copy.cjs');
 const { fileIdentity, identityAt } = require('./managed-files.cjs');
 const { assetFiles } = require('./photo-assets.cjs');
-const { sourceSettings } = require('./settings-store.cjs');
 const { EMPTY_STAR_COUNTS, STAR_STAGES: stages } = require('../shared/workspace-view.cjs');
 
 function emptyRating() {
@@ -70,7 +69,7 @@ function restoreRating(photo, records) {
   let state;
   const empty = { ...emptyRating(), ratingConflict: false };
   for (const member of assetFiles(photo)) {
-    const record = records?.[memberKey(photo, member)];
+    const record = records.get(memberKey(photo, member));
     if (!record) continue;
     if (!identityAt(member.identity, record.identity) || ![0, 1, 2, 3].includes(record.state?.rating)) return empty;
     if (state && !sameRating(state, record.state)) return { ...empty, ratingConflict: true };
@@ -84,18 +83,5 @@ function sameRating(first, second) {
     stages.every((stage) => first.reviewed?.[stage] === second.reviewed?.[stage]);
 }
 
-async function commitRatings(store, folder, records) {
-  return store.update((settings) => {
-    const source = sourceSettings(settings, folder);
-    const saved = source.ratings ?? {};
-    for (const { key, record } of records) {
-      if (record) saved[key] = record;
-      else delete saved[key];
-    }
-    settings.sources[folder] = { ...source, ratings: saved };
-    return saved;
-  });
-}
-
-module.exports = { commitRatings, emptyRating, memberRatingKeys, memberRatings, ratingCounts,
+module.exports = { emptyRating, memberRatingKeys, memberRatings, ratingCounts,
   restoreRating, sameRating, updatedRating, validateRatingChanges };

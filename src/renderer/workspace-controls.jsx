@@ -325,6 +325,9 @@ export function ViewControls({ workspace, info, clipping, toggleInfo, toggleClip
 export function StageBar({ workspace, requestClear }) {
   if (!workspace.stage.items.length || workspace.stage.recovered) return null
   const { deletes, favorites, copies } = stageSummary(workspace.stage)
+  if (workspace.starMode) {
+    return <p className="stage-hint" role="status">还有 {deletes + favorites + copies} 项待提交，返回文件管理执行。</p>
+  }
   const committing = workspace.working === '提交暂存'
   const progress = committing && workspace.progress
   return <div className="stage-bar" aria-label="待提交变更">

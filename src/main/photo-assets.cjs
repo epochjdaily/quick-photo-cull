@@ -9,6 +9,39 @@ const pairRaster = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const rasterPriority = ['.jpg', '.jpeg', '.png', '.webp'];
 const jpeg = new Set(['.jpg', '.jpeg']);
 
+function isPhotoFile(file) {
+  return raster.has(path.extname(file).toLowerCase()) || isRawFile(file);
+}
+
+function assetStem(file) {
+  return path.parse(file).name.normalize('NFC').toLowerCase();
+}
+
+function pairFiles(files, pairRawWithJpg, compare) {
+  const separate = (file) => ({ file, companions: [] });
+  if (!pairRawWithJpg) return files.map(separate);
+  const byStem = new Map();
+  for (const file of files) {
+    const stem = assetStem(file);
+    if (!byStem.has(stem)) byStem.set(stem, []);
+    byStem.get(stem).push(file);
+  }
+  const paired = [];
+  for (const variants of byStem.values()) {
+    const raws = variants.filter(isRawFile).sort(compare);
+    const display = variants.filter((file) => pairRaster.has(path.extname(file).toLowerCase())).sort((left, right) =>
+      rasterPriority.indexOf(path.extname(left).toLowerCase()) - rasterPriority.indexOf(path.extname(right).toLowerCase()) || compare(left, right));
+    const primary = display[0];
+    if (primary && raws.length) {
+      paired.push({ file: primary, companions: raws });
+      paired.push(...variants.filter((file) => file !== primary && !isRawFile(file)).map(separate));
+    } else {
+      paired.push(...variants.map(separate));
+    }
+  }
+  return paired;
+}
+
 function formatFor(file, companions = []) {
   const extension = path.extname(file).slice(1).toUpperCase().replace(/^JPEG$/, 'JPG');
   return companions.length ? `RAW+${extension}` : extension;
@@ -86,33 +119,66 @@ async function scanAssets(root, { includeSubdirectories = false, maxDepth = 5, p
           !reserved.has(entry.name) && !ignored.has(pathKey(file))) {
         await visit(file, depth + 1);
       }
-      if (entry.isFile() && (raster.has(path.extname(entry.name).toLowerCase()) || isRawFile(file))) files.push(file);
+      if (entry.isFile() && isPhotoFile(file)) files.push(file);
     }
-    if (!pairRawWithJpg) {
-      found.push(...files.map((file) => ({ file, companions: [] })));
-      return;
-    }
-    const byStem = new Map();
-    for (const file of files) {
-      const stem = path.parse(file).name.normalize('NFC').toLowerCase();
-      if (!byStem.has(stem)) byStem.set(stem, []);
-      byStem.get(stem).push(file);
-    }
-    for (const variants of byStem.values()) {
-      const raws = variants.filter(isRawFile).sort(compare);
-      const display = variants.filter((file) => pairRaster.has(path.extname(file).toLowerCase())).sort((left, right) =>
-        rasterPriority.indexOf(path.extname(left).toLowerCase()) - rasterPriority.indexOf(path.extname(right).toLowerCase()) || compare(left, right));
-      const primary = display[0];
-      if (primary && raws.length) {
-        found.push({ file: primary, companions: raws });
-        found.push(...variants.filter((file) => file !== primary && !isRawFile(file)).map((file) => ({ file, companions: [] })));
-      } else {
-        found.push(...variants.map((file) => ({ file, companions: [] })));
-      }
-    }
+    for (const asset of pairFiles(files, pairRawWithJpg, compare)) found.push(asset);
   }
   await visit(root, 0);
   return found.sort((left, right) => compare(path.relative(root, left.file), path.relative(root, right.file)));
 }
 
-module.exports = { assetFiles, ensureSourceParent, filesForFormat, formatFor, relativeIn, scanAssets, verifyAsset, verifyMember };
+async function scanLeafAssets(root, { includeSubdirectories, maxDepth = 5, pairRawWithJpg, exclude }, names, previous, compare) {
+  if (!Array.isArray(names) || !names.length) return null;
+  const files = names.map((name) => typeof name === 'string' ? path.resolve(root, name) : null);
+  if (files.some((file, index) => !file || relativeIn(file, root) !== names[index] || !isPhotoFile(file))) return null;
+  const directory = path.dirname(files[0]);
+  // Distinct Windows directories can have names that normalize to the same comparison key.
+  if (files.some((file) => path.dirname(file) !== directory)) return null;
+  const parents = path.relative(root, directory).split(path.sep).filter(Boolean);
+  if (parents.length && (!includeSubdirectories || parents.length > maxDepth)) return null;
+  const ignored = new Set(exclude.map(pathKey));
+  const managed = new Set(Object.values(MANAGED).map(pathKey));
+  let parent = root;
+  for (const part of parents) {
+    parent = path.join(parent, part);
+    if (part.startsWith('.') || managed.has(pathKey(part)) || ignored.has(pathKey(parent))) return null;
+  }
+  const requested = new Set(files.map(pathKey));
+  if (files.some((file) => ignored.has(pathKey(file)) || managed.has(pathKey(path.basename(file))))) return null;
+  const stems = new Set(files.map(assetStem));
+  const matches = (file) => pairRawWithJpg ? stems.has(assetStem(file)) : requested.has(pathKey(file));
+  const affected = [];
+  const priorFiles = new Set();
+  for (const photo of previous) {
+    const relative = relativeIn(photo.path, directory);
+    if (!relative) continue;
+    const parts = relative.split(path.sep);
+    if (parts.length > 1) {
+      if (requested.has(pathKey(path.join(directory, parts[0])))) return null;
+    } else if (matches(photo.path)) {
+      affected.push(photo);
+      for (const part of assetFiles(photo)) priorFiles.add(pathKey(part.path));
+    }
+  }
+  await ensureSourceParent(files[0], root);
+  const identity = await probe(directory);
+  if (!identity?.isDirectory()) return null;
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  const after = await probe(directory);
+  if (!after?.isDirectory() || identity.dev !== after.dev || identity.ino !== after.ino || identity.birthtimeNs !== after.birthtimeNs) return null;
+  const present = new Set();
+  const candidates = [];
+  for (const entry of entries) {
+    const file = path.join(directory, entry.name);
+    const key = pathKey(file);
+    if (requested.has(key)) {
+      if (!entry.isFile()) return null;
+      present.add(key);
+    }
+    if (entry.isFile() && isPhotoFile(file) && matches(file)) candidates.push(file);
+  }
+  if ([...requested].some((file) => !present.has(file) && !priorFiles.has(file))) return null;
+  return { affected, assets: pairFiles(candidates, pairRawWithJpg, compare) };
+}
+
+module.exports = { assetFiles, ensureSourceParent, filesForFormat, formatFor, isPhotoFile, relativeIn, scanAssets, scanLeafAssets, verifyAsset, verifyMember };
